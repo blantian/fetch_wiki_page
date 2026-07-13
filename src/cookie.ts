@@ -26,13 +26,16 @@ export function defaultWikiCookieFile(): string {
   return join(homedir(), ".config", "cagent", "wiki", "cookie.txt");
 }
 
-export function resolveWikiCookie(env: EnvLike = process.env): string | undefined {
+export function resolveWikiCookie(
+  env: EnvLike = process.env,
+  defaultCookieFile: string = defaultWikiCookieFile()
+): string | undefined {
   const explicitCookieFile = env.WIKI_COOKIE_FILE?.trim();
   if (explicitCookieFile) {
     return readCookieFile(explicitCookieFile);
   }
 
-  const defaultCookie = readCookieFile(defaultWikiCookieFile());
+  const defaultCookie = readCookieFile(defaultCookieFile);
   if (defaultCookie) {
     return defaultCookie;
   }
@@ -41,8 +44,11 @@ export function resolveWikiCookie(env: EnvLike = process.env): string | undefine
   return cookie ? cookie : undefined;
 }
 
-export function requireWikiCookie(env: EnvLike = process.env): string {
-  const cookie = resolveWikiCookie(env);
+export function requireWikiCookie(
+  env: EnvLike = process.env,
+  defaultCookieFile?: string
+): string {
+  const cookie = resolveWikiCookie(env, defaultCookieFile);
 
   if (!cookie) {
     throw new Error(
@@ -53,9 +59,11 @@ export function requireWikiCookie(env: EnvLike = process.env): string {
   return cookie;
 }
 
-export function cookieSourceInfo(env: EnvLike = process.env): CookieSourceInfo {
+export function cookieSourceInfo(
+  env: EnvLike = process.env,
+  defaultCookieFile: string = defaultWikiCookieFile()
+): CookieSourceInfo {
   const explicitCookieFile = env.WIKI_COOKIE_FILE?.trim();
-  const defaultCookieFile = defaultWikiCookieFile();
   const explicitCookie = explicitCookieFile ? readCookieFile(explicitCookieFile) : undefined;
   const defaultCookie = explicitCookieFile ? undefined : readCookieFile(defaultCookieFile);
   const envCookie = explicitCookieFile || defaultCookie ? undefined : env.WIKI_COOKIE?.trim();

@@ -21,8 +21,8 @@ const TOOL_NAMES = [
   "get_wiki_requirement_bundle"
 ] as const;
 
-export function wikiHealthPayload(env: EnvLike = process.env) {
-  const cookieInfo = cookieSourceInfo(env);
+export function wikiHealthPayload(env: EnvLike = process.env, defaultCookieFile?: string) {
+  const cookieInfo = cookieSourceInfo(env, defaultCookieFile);
 
   return {
     configured: cookieInfo.configured,

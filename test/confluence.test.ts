@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -9,16 +9,21 @@ import { buildSearchCql, extractPageIdFromUrl, wikiAbsoluteUrl } from "../src/co
 import { WikiHttpClient, userFacingHttpError } from "../src/httpClient.js";
 import { wikiHealthPayload } from "../src/mcpServer.js";
 
+// Fake default cookie path that does not exist, so cookie-handling tests
+// never depend on the real ~/.config/cagent/wiki/cookie.txt.
+const noDefaultCookie = join(tmpdir(), "fetchwiki-no-default-cookie");
+
 describe("cookie handling", () => {
   it("requires WIKI_COOKIE to be configured", () => {
-    expect(() => requireWikiCookie({})).toThrow(/WIKI_COOKIE/);
+    expect(() => requireWikiCookie({}, noDefaultCookie)).toThrow(/WIKI_COOKIE/);
   });
 
   it("accepts a standard cookie string from the environment", () => {
     expect(
-      requireWikiCookie({
-        WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def; ULPTOKEN=ghi; think_language=zh"
-      })
+      requireWikiCookie(
+        { WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def; ULPTOKEN=ghi; think_language=zh" },
+        noDefaultCookie
+      )
     ).toContain("JSESSIONID=abc");
   });
 
@@ -42,11 +47,34 @@ describe("cookie handling", () => {
 
     try {
       expect(
-        requireWikiCookie({
-          WIKI_COOKIE_FILE: file,
-          WIKI_COOKIE: "JSESSIONID=env"
-        })
+        requireWikiCookie(
+          { WIKI_COOKIE_FILE: file, WIKI_COOKIE: "JSESSIONID=env" },
+          noDefaultCookie
+        )
       ).toBe("JSESSIONID=file; PHPSESSID=file2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the default cagent cookie file before WIKI_COOKIE when it exists", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wiki-cookie-"));
+    const defaultPath = join(dir, "cookie.txt");
+    mkdirSync(join(defaultPath, ".."), { recursive: true });
+    writeFileSync(defaultPath, "JSESSIONID=default; PHPSESSID=def\n");
+
+    try {
+      expect(
+        requireWikiCookie(
+          { WIKI_COOKIE: "JSESSIONID=env" },
+          defaultPath
+        )
+      ).toBe("JSESSIONID=default; PHPSESSID=def");
+
+      const info = cookieSourceInfo({ WIKI_COOKIE: "JSESSIONID=env" }, defaultPath);
+      expect(info.configured).toBe(true);
+      expect(info.cookieSource).toBe("file");
+      expect(info.cookieFile).toBe(defaultPath);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -59,10 +87,10 @@ describe("cookie handling", () => {
 
     try {
       expect(
-        cookieSourceInfo({
-          WIKI_COOKIE_FILE: file,
-          WIKI_COOKIE: "JSESSIONID=env"
-        })
+        cookieSourceInfo(
+          { WIKI_COOKIE_FILE: file, WIKI_COOKIE: "JSESSIONID=env" },
+          noDefaultCookie
+        )
       ).toEqual({
         configured: true,
         cookieSource: "file",
@@ -76,9 +104,7 @@ describe("cookie handling", () => {
 
   it("reports unreadable cookie files as missing", () => {
     expect(
-      cookieSourceInfo({
-        WIKI_COOKIE_FILE: "/path/that/does/not/exist"
-      })
+      cookieSourceInfo({ WIKI_COOKIE_FILE: "/path/that/does/not/exist" }, noDefaultCookie)
     ).toEqual({
       configured: false,
       cookieSource: "missing",
@@ -111,9 +137,7 @@ describe("wiki HTTP client", () => {
 describe("MCP health payload", () => {
   it("reports configured cookie names without values", () => {
     expect(
-      wikiHealthPayload({
-        WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def; ULPTOKEN=ghi"
-      })
+      wikiHealthPayload({ WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def; ULPTOKEN=ghi" }, noDefaultCookie)
     ).toEqual({
       configured: true,
       baseUrl: "https://wiki.imgo.tv",
@@ -126,7 +150,7 @@ describe("MCP health payload", () => {
   });
 
   it("reports missing cookie without throwing", () => {
-    expect(wikiHealthPayload({})).toEqual({
+    expect(wikiHealthPayload({}, noDefaultCookie)).toEqual({
       configured: false,
       baseUrl: "https://wiki.imgo.tv",
       cookieSource: "missing",
