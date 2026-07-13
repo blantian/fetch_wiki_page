@@ -358,6 +358,27 @@ export class ConfluenceClient {
           };
         } catch (error) {
           if (error instanceof WikiHttpError && error.status === 404) {
+            try {
+              const htmlUrl = `${WIKI_BASE_URL}/pages/viewpage.action?pageId=${reference.pageId}`;
+              const html = await this.http.getText(htmlUrl);
+              const $ = cheerio.load(html);
+              const title =
+                $("#title-text").text().trim() ||
+                $("h1").first().text().trim() ||
+                $("title").text().replace(/\s+-\s+.*$/, "").trim() ||
+                "";
+              const bodyText = $.text();
+              if (title === "没有权限" || bodyText.includes("您没有查看此页面的权限")) {
+                return {
+                  ...reference,
+                  status: "permission_denied" as const,
+                  title: "没有权限",
+                  snippet: bodyText.slice(0, 500)
+                };
+              }
+            } catch {
+              // HTML fallback failed, fall through to not_found
+            }
             return { ...reference, status: "not_found" as const, error: userFacingHttpError(error) };
           }
           return { ...reference, status: "error" as const, error: userFacingHttpError(error) };
