@@ -1,0 +1,176 @@
+import { describe, expect, it } from "vitest";
+
+import { cookieNamesFromHeader, requireWikiCookie } from "../src/cookie.js";
+import { htmlToMarkdown, htmlToText, referencedPageIds } from "../src/markdown.js";
+import { buildSearchCql, extractPageIdFromUrl, wikiAbsoluteUrl } from "../src/confluence.js";
+import { WikiHttpClient, userFacingHttpError } from "../src/httpClient.js";
+import { wikiHealthPayload } from "../src/mcpServer.js";
+
+describe("cookie handling", () => {
+  it("requires WIKI_COOKIE to be configured", () => {
+    expect(() => requireWikiCookie({})).toThrow(/WIKI_COOKIE/);
+  });
+
+  it("accepts a standard cookie string from the environment", () => {
+    expect(
+      requireWikiCookie({
+        WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def; ULPTOKEN=ghi; think_language=zh"
+      })
+    ).toContain("JSESSIONID=abc");
+  });
+
+  it("extracts cookie names without exposing values", () => {
+    expect(
+      cookieNamesFromHeader("JSESSIONID=abc; PHPSESSID=def; ULPTOKEN=ghi; think_language=zh; **URL**=%2FAdmin")
+    ).toEqual(["JSESSIONID", "PHPSESSID", "ULPTOKEN", "think_language", "**URL**"]);
+  });
+
+  it("ignores malformed cookie header segments when extracting names", () => {
+    expect(cookieNamesFromHeader("JSESSIONID=abc; malformed; PHPSESSID=def; =empty")).toEqual([
+      "JSESSIONID",
+      "PHPSESSID"
+    ]);
+  });
+});
+
+describe("wiki HTTP client", () => {
+  it("maps abort errors to a clear timeout message", () => {
+    expect(userFacingHttpError(new Error("The operation was aborted"))).toBe("网络异常：Wiki 请求超时");
+  });
+
+  it("uses a positive custom timeout from constructor options", () => {
+    const client = new WikiHttpClient("JSESSIONID=abc", { timeoutMs: 1234 });
+    expect(client.timeoutMs).toBe(1234);
+  });
+
+  it("falls back to the default timeout for invalid constructor options", () => {
+    const client = new WikiHttpClient("JSESSIONID=abc", { timeoutMs: 0 });
+    expect(client.timeoutMs).toBe(15000);
+  });
+});
+
+describe("MCP health payload", () => {
+  it("reports configured cookie names without values", () => {
+    expect(
+      wikiHealthPayload({
+        WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def; ULPTOKEN=ghi"
+      })
+    ).toEqual({
+      configured: true,
+      baseUrl: "https://wiki.imgo.tv",
+      cookieNames: ["JSESSIONID", "PHPSESSID", "ULPTOKEN"],
+      sdk: "stdio",
+      tools: ["fetch_wiki_page", "search_wiki", "get_wiki_attachments", "wiki_health_check"]
+    });
+  });
+
+  it("reports missing cookie without throwing", () => {
+    expect(wikiHealthPayload({})).toEqual({
+      configured: false,
+      baseUrl: "https://wiki.imgo.tv",
+      cookieNames: [],
+      sdk: "stdio",
+      tools: ["fetch_wiki_page", "search_wiki", "get_wiki_attachments", "wiki_health_check"]
+    });
+  });
+});
+
+describe("confluence search CQL", () => {
+  it("searches text by default", () => {
+    expect(buildSearchCql({ keyword: "绘本" })).toBe('text~"绘本"');
+  });
+
+  it("supports title-only search", () => {
+    expect(buildSearchCql({ keyword: "绘本", titleOnly: true })).toBe('title~"绘本"');
+  });
+
+  it("supports space restriction", () => {
+    expect(buildSearchCql({ keyword: "绘本", space: "ATAP" })).toBe('text~"绘本" AND space="ATAP"');
+  });
+
+  it("escapes quotes in keyword and space", () => {
+    expect(buildSearchCql({ keyword: 'a"b', space: 'A"T' })).toBe('text~"a\\"b" AND space="A\\"T"');
+  });
+});
+
+describe("confluence URL helpers", () => {
+  it("extracts pageId from viewpage URLs", () => {
+    expect(extractPageIdFromUrl("https://wiki.imgo.tv/pages/viewpage.action?pageId=121145359")).toBe(
+      "121145359"
+    );
+  });
+
+  it("turns relative wiki links into absolute URLs", () => {
+    expect(wikiAbsoluteUrl("/download/attachments/121145359/image.png")).toBe(
+      "https://wiki.imgo.tv/download/attachments/121145359/image.png"
+    );
+  });
+});
+
+describe("markdown conversion", () => {
+  const html = `
+    <div id="main-content">
+      <h1>少儿模式（乐学版）</h1>
+      <table>
+        <tr><th>坑位</th><th>名称</th></tr>
+        <tr><td>position1</td><td>推荐</td></tr>
+        <tr><td>position3_a</td><td>专题</td></tr>
+      </table>
+      <p><img src="/download/attachments/121145359/demo.png" alt="原型图"></p>
+      <p><a href="/pages/viewpage.action?pageId=999">引用页</a></p>
+    </div>`;
+
+  it("preserves GFM tables and absolute image URLs", () => {
+    const markdown = htmlToMarkdown(html, "https://wiki.imgo.tv/pages/viewpage.action?pageId=121145359");
+
+    expect(markdown).toContain("| position1 | 推荐 |");
+    expect(markdown).toContain("| position3_a | 专题 |");
+    expect(markdown).toContain("![原型图](https://wiki.imgo.tv/download/attachments/121145359/demo.png)");
+  });
+
+  it("converts Confluence tables with layout attributes to GFM tables", () => {
+    const markdown = htmlToMarkdown(`
+      <div class="wiki-content">
+        <table class="wrapped confluenceTable">
+          <colgroup><col style="width: 50%"><col style="width: 50%"></colgroup>
+          <tbody>
+            <tr><th class="confluenceTh">模块名称</th><th class="confluenceTh">原型</th></tr>
+            <tr>
+              <td colspan="1" class="confluenceTd"><strong>position3_a</strong></td>
+              <td rowspan="1" class="confluenceTd"><img src="/download/attachments/121145359/demo.png"></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>`);
+
+    expect(markdown).toContain("| 模块名称 | 原型 |");
+    expect(markdown).toContain("| --- | --- |");
+    expect(markdown).toContain("| **position3_a** | ![](https://wiki.imgo.tv/download/attachments/121145359/demo.png) |");
+    expect(markdown).not.toContain("<table");
+  });
+
+  it("keeps paragraph-wrapped table cell content on one GFM row", () => {
+    const markdown = htmlToMarkdown(`
+      <table>
+        <tbody>
+          <tr><th>模块名称</th><th>原型</th></tr>
+          <tr>
+            <td><p><strong>position1</strong></p></td>
+            <td><div><p><img src="/download/attachments/121145359/demo.png"></p></div></td>
+          </tr>
+        </tbody>
+      </table>`);
+
+    expect(markdown).toContain("| **position1** | ![](https://wiki.imgo.tv/download/attachments/121145359/demo.png) |");
+    expect(markdown).not.toContain("| \n");
+  });
+
+  it("extracts referenced page ids", () => {
+    expect(referencedPageIds(html)).toEqual(["999"]);
+  });
+
+  it("converts html to readable text", () => {
+    expect(htmlToText(html)).toContain("少儿模式（乐学版）");
+    expect(htmlToText(html)).toContain("position3_a");
+  });
+});
