@@ -4,6 +4,150 @@ import { gfm } from "turndown-plugin-gfm";
 
 import { WIKI_BASE_URL, wikiAbsoluteUrl } from "./wikiUrl.js";
 
+export interface WikiHeading {
+  level: number;
+  text: string;
+}
+
+export interface WikiTextSignal {
+  text: string;
+  tagName?: string;
+}
+
+export interface WikiKeywordSignal {
+  keyword: string;
+  text: string;
+}
+
+export interface WikiLink {
+  text: string;
+  href: string;
+  pageId?: string;
+}
+
+export interface WikiInlineImage {
+  url: string;
+  alt?: string;
+  sectionTitle?: string;
+}
+
+export interface WikiTable {
+  headers: string[];
+  rows: string[][];
+}
+
+export interface WikiEvidence {
+  headings: WikiHeading[];
+  duplicateHeadings: string[];
+  strikethrough: WikiTextSignal[];
+  uncertainKeywords: WikiKeywordSignal[];
+  links: WikiLink[];
+  inlineImages: WikiInlineImage[];
+  tables: WikiTable[];
+}
+
+const UNCERTAIN_KEYWORDS = ["待定", "需技术评估", "考虑", "暂定", "后续", "是否", "确认", "评估", "去掉", "无该需求"];
+
+function normalizeText(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+export function extractWikiEvidence(html: string, sourceUrl = WIKI_BASE_URL): WikiEvidence {
+  const $ = cheerio.load(normalizeWikiHtml(html, sourceUrl));
+  const headings: WikiHeading[] = [];
+  const headingCounts = new Map<string, number>();
+
+  $("h1,h2,h3,h4,h5,h6").each((_, element) => {
+    const text = normalizeText($(element).text());
+    if (!text) {
+      return;
+    }
+    headings.push({ level: Number(element.tagName.slice(1)), text });
+    headingCounts.set(text, (headingCounts.get(text) ?? 0) + 1);
+  });
+
+  const strikethrough: WikiTextSignal[] = [];
+  $("del,s,strike,[style*='line-through']").each((_, element) => {
+    const text = normalizeText($(element).text());
+    if (text) {
+      strikethrough.push({ text, tagName: element.tagName });
+    }
+  });
+
+  const pageText = normalizeText($.text());
+  const uncertainKeywords: WikiKeywordSignal[] = [];
+  for (const keyword of UNCERTAIN_KEYWORDS) {
+    let index = pageText.indexOf(keyword);
+    while (index >= 0) {
+      const start = Math.max(0, index - 30);
+      const end = Math.min(pageText.length, index + keyword.length + 30);
+      uncertainKeywords.push({ keyword, text: pageText.slice(start, end) });
+      index = pageText.indexOf(keyword, index + keyword.length);
+    }
+  }
+
+  const links: WikiLink[] = [];
+  $("a[href]").each((_, element) => {
+    const href = $(element).attr("href");
+    if (!href) {
+      return;
+    }
+    const absoluteHref = wikiAbsoluteUrl(href, sourceUrl);
+    links.push({
+      text: normalizeText($(element).text()),
+      href: absoluteHref,
+      pageId: absoluteHref.match(/[?&]pageId=(\d+)/)?.[1]
+    });
+  });
+
+  const inlineImages: WikiInlineImage[] = [];
+  let currentSection = "";
+  $("h1,h2,h3,h4,h5,h6,img").each((_, element) => {
+    if (element.tagName.toLowerCase() === "img") {
+      const src = $(element).attr("src");
+      if (src) {
+        inlineImages.push({
+          url: wikiAbsoluteUrl(src, sourceUrl),
+          alt: $(element).attr("alt"),
+          sectionTitle: currentSection || undefined
+        });
+      }
+      return;
+    }
+    currentSection = normalizeText($(element).text());
+  });
+
+  const tables: WikiTable[] = [];
+  $("table").each((_, table) => {
+    const rows: string[][] = [];
+    $(table)
+      .find("tr")
+      .each((__, row) => {
+        const cells = $(row)
+          .find("th,td")
+          .map((___, cell) => normalizeText($(cell).text()))
+          .get();
+        if (cells.length > 0) {
+          rows.push(cells);
+        }
+      });
+
+    if (rows.length > 0) {
+      tables.push({ headers: rows[0], rows: rows.slice(1) });
+    }
+  });
+
+  return {
+    headings,
+    duplicateHeadings: [...headingCounts.entries()].filter(([, count]) => count > 1).map(([text]) => text),
+    strikethrough,
+    uncertainKeywords,
+    links,
+    inlineImages,
+    tables
+  };
+}
+
 export function extractContentHtml(html: string): string {
   const $ = cheerio.load(html);
   const content = $("#main-content").first();

@@ -43,6 +43,25 @@ export WIKI_COOKIE='JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=
 
 不要把真实 Cookie 写入源码或提交到仓库。
 
+推荐使用动态 Cookie 文件：
+
+```bash
+mkdir -p ~/.config/wiki-imgo
+printf '%s\n' 'JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx' > ~/.config/wiki-imgo/cookie.txt
+chmod 600 ~/.config/wiki-imgo/cookie.txt
+```
+
+Codex MCP 配置中使用 `WIKI_COOKIE_FILE`：
+
+```json
+"env": {
+  "WIKI_COOKIE_FILE": "/Users/buluesky/.config/wiki-imgo/cookie.txt",
+  "WIKI_REQUEST_TIMEOUT_MS": "15000"
+}
+```
+
+`WIKI_COOKIE_FILE` 优先级高于 `WIKI_COOKIE`，每次 Wiki 请求前重新读取文件内容。
+
 ## Claude Desktop 配置示例
 
 ```json
@@ -117,6 +136,27 @@ npm run build
   "space": "ATAP"
 }
 ```
+
+## Wiki Evidence API
+
+这些工具只返回证据，不判断需求是否应该实现。需求取舍由 Codex、Claude Code 或其他 coding agent 完成。
+
+- `get_wiki_page_context` — 获取页面完整上下文：正文、标题结构、表格、链接、图片、删除线和不确定关键词信号。
+- `get_wiki_comments` — 获取页面评论，每条评论包含正文、作者、时间和独立的 evidence signals。
+- `get_wiki_references` — 获取页面引用的其他 Wiki 页面，可选抓取被引用页面的标题和摘要。权限拒绝的引用不会被静默丢弃。
+- `get_wiki_assets` — 列出页面内嵌图片和附件资源。
+- `download_wiki_asset` — 下载指定 Wiki 资源到本地目录。
+- `get_wiki_requirement_bundle` — 聚合获取完整 evidence bundle，一次性拉取上下文、评论、引用、资产和权限问题列表。
+
+## 与 lanhu-mcp 协同
+
+本项目不调用也不修改 `lanhu-mcp`。推荐 coding agent 工作流：
+
+1. 使用本 MCP 获取 Wiki evidence bundle。
+2. 模型从证据中识别 Lanhu URL、设计名或页面关键词。
+3. 使用 `lanhu-mcp` 获取设计图、HTML/CSS 和切图。
+4. 模型生成 `implementation-context.md`。
+5. coding agent 根据需求证据和设计证据实现。
 
 ## 工具示例
 

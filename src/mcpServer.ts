@@ -6,17 +6,30 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { z } from "zod";
 
 import { ConfluenceClient, toStructuredError, WIKI_BASE_URL } from "./confluence.js";
-import { cookieNamesFromHeader, type EnvLike } from "./cookie.js";
+import { cookieSourceInfo, type EnvLike } from "./cookie.js";
 
-const TOOL_NAMES = ["fetch_wiki_page", "search_wiki", "get_wiki_attachments", "wiki_health_check"] as const;
+const TOOL_NAMES = [
+  "fetch_wiki_page",
+  "search_wiki",
+  "get_wiki_attachments",
+  "wiki_health_check",
+  "get_wiki_page_context",
+  "get_wiki_comments",
+  "get_wiki_references",
+  "get_wiki_assets",
+  "download_wiki_asset",
+  "get_wiki_requirement_bundle"
+] as const;
 
 export function wikiHealthPayload(env: EnvLike = process.env) {
-  const cookie = env.WIKI_COOKIE?.trim();
+  const cookieInfo = cookieSourceInfo(env);
 
   return {
-    configured: Boolean(cookie),
+    configured: cookieInfo.configured,
     baseUrl: WIKI_BASE_URL,
-    cookieNames: cookie ? cookieNamesFromHeader(cookie) : [],
+    cookieSource: cookieInfo.cookieSource,
+    cookieFile: cookieInfo.cookieFile,
+    cookieNames: cookieInfo.cookieNames,
     sdk: "stdio",
     tools: [...TOOL_NAMES]
   };
@@ -39,6 +52,45 @@ const searchWikiSchema = z.object({
 
 const getWikiAttachmentsSchema = z.object({
   pageId: z.string().min(1)
+});
+
+const getWikiPageContextSchema = z
+  .object({
+    url: z.string().url().optional(),
+    pageId: z.string().min(1).optional(),
+    includeHtml: z.boolean().default(false)
+  })
+  .refine((input) => input.url || input.pageId, "url 与 pageId 至少提供一个");
+
+const getWikiCommentsSchema = z.object({
+  pageId: z.string().min(1),
+  limit: z.number().int().min(1).max(100).default(100),
+  includeHtml: z.boolean().default(false)
+});
+
+const getWikiReferencesSchema = z.object({
+  pageId: z.string().min(1),
+  fetch: z.boolean().default(false),
+  depth: z.number().int().min(1).max(2).default(1)
+});
+
+const getWikiAssetsSchema = z.object({
+  pageId: z.string().min(1),
+  includeInlineImages: z.boolean().default(true),
+  includeAttachments: z.boolean().default(true)
+});
+
+const downloadWikiAssetSchema = z.object({
+  url: z.string().url(),
+  outputDir: z.string().min(1)
+});
+
+const getWikiRequirementBundleSchema = z.object({
+  pageId: z.string().min(1),
+  includeComments: z.boolean().default(true),
+  includeReferences: z.boolean().default(true),
+  includeAssets: z.boolean().default(true),
+  referenceDepth: z.number().int().min(1).max(2).default(1)
 });
 
 export function createMcpServer(client = new ConfluenceClient()): Server {
@@ -127,6 +179,85 @@ export function createMcpServer(client = new ConfluenceClient()): Server {
           type: "object",
           properties: {}
         }
+      },
+      {
+        name: "get_wiki_page_context",
+        description: "获取 Wiki 页面证据上下文：正文、标题结构、表格、链接、图片、删除线和不确定关键词信号。不做需求裁决。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            url: { type: "string" },
+            pageId: { type: "string" },
+            includeHtml: { type: "boolean", default: false }
+          },
+          anyOf: [{ required: ["url"] }, { required: ["pageId"] }]
+        }
+      },
+      {
+        name: "get_wiki_comments",
+        description: "获取 Confluence 页面评论列表，返回评论正文、作者、时间和 evidence signals。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            pageId: { type: "string" },
+            limit: { type: "number", default: 100, minimum: 1, maximum: 100 },
+            includeHtml: { type: "boolean", default: false }
+          },
+          required: ["pageId"]
+        }
+      },
+      {
+        name: "get_wiki_references",
+        description: "获取 Wiki 页面引用的其他页面链接，可选抓取被引用页面的标题和摘要。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            pageId: { type: "string" },
+            fetch: { type: "boolean", default: false },
+            depth: { type: "number", default: 1, minimum: 1, maximum: 2 }
+          },
+          required: ["pageId"]
+        }
+      },
+      {
+        name: "get_wiki_assets",
+        description: "列出 Wiki 页面的内嵌图片和附件，返回 URL、媒体类型和文件大小。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            pageId: { type: "string" },
+            includeInlineImages: { type: "boolean", default: true },
+            includeAttachments: { type: "boolean", default: true }
+          },
+          required: ["pageId"]
+        }
+      },
+      {
+        name: "download_wiki_asset",
+        description: "下载 Wiki 附件或图片到本地目录。仅支持 wiki.imgo.tv 域名。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            url: { type: "string" },
+            outputDir: { type: "string" }
+          },
+          required: ["url", "outputDir"]
+        }
+      },
+      {
+        name: "get_wiki_requirement_bundle",
+        description: "聚合获取 Wiki 页面的完整 evidence bundle：上下文、评论、引用、资产和权限问题。不做需求裁决。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            pageId: { type: "string" },
+            includeComments: { type: "boolean", default: true },
+            includeReferences: { type: "boolean", default: true },
+            includeAssets: { type: "boolean", default: true },
+            referenceDepth: { type: "number", default: 1, minimum: 1, maximum: 2 }
+          },
+          required: ["pageId"]
+        }
       }
     ]
   }));
@@ -152,6 +283,36 @@ export function createMcpServer(client = new ConfluenceClient()): Server {
 
       if (name === "wiki_health_check") {
         return jsonToolResult(wikiHealthPayload());
+      }
+
+      if (name === "get_wiki_page_context") {
+        const input = getWikiPageContextSchema.parse(args ?? {});
+        return jsonToolResult(await client.getWikiPageContext(input));
+      }
+
+      if (name === "get_wiki_comments") {
+        const input = getWikiCommentsSchema.parse(args ?? {});
+        return jsonToolResult(await client.getWikiComments(input.pageId, input));
+      }
+
+      if (name === "get_wiki_references") {
+        const input = getWikiReferencesSchema.parse(args ?? {});
+        return jsonToolResult(await client.getWikiReferences(input.pageId, input));
+      }
+
+      if (name === "get_wiki_assets") {
+        const input = getWikiAssetsSchema.parse(args ?? {});
+        return jsonToolResult(await client.getWikiAssets(input.pageId, input));
+      }
+
+      if (name === "download_wiki_asset") {
+        const input = downloadWikiAssetSchema.parse(args ?? {});
+        return jsonToolResult(await client.downloadWikiAsset(input));
+      }
+
+      if (name === "get_wiki_requirement_bundle") {
+        const input = getWikiRequirementBundleSchema.parse(args ?? {});
+        return jsonToolResult(await client.getWikiRequirementBundle(input));
       }
 
       return jsonToolResult({ error: `未知工具：${name}` }, true);

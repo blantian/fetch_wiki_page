@@ -1,7 +1,18 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import * as cheerio from "cheerio";
 
 import { WikiHttpClient, WikiHttpError, userFacingHttpError } from "./httpClient.js";
-import { htmlToMarkdown, htmlToText, normalizeWikiHtml, referencedPageIds } from "./markdown.js";
+import {
+  extractWikiEvidence,
+  htmlToMarkdown,
+  htmlToText,
+  normalizeWikiHtml,
+  referencedPageIds,
+  type WikiEvidence,
+  type WikiInlineImage,
+  type WikiLink
+} from "./markdown.js";
 import { WIKI_BASE_URL, wikiAbsoluteUrl } from "./wikiUrl.js";
 
 export { WIKI_BASE_URL, wikiAbsoluteUrl };
@@ -60,6 +71,90 @@ export interface WikiAttachment {
   mediaType?: string;
   fileSize?: number;
   downloadUrl?: string;
+}
+
+export interface WikiPageContext {
+  page: {
+    title: string;
+    pageId?: string;
+    space?: string;
+    version?: number;
+    url: string;
+    source: "rest" | "html";
+  };
+  content: {
+    markdown: string;
+    text: string;
+    html?: string;
+  };
+  structure: {
+    headings: WikiEvidence["headings"];
+    tables: WikiEvidence["tables"];
+  };
+  signals: {
+    strikethrough: WikiEvidence["strikethrough"];
+    uncertainKeywords: WikiEvidence["uncertainKeywords"];
+    duplicateHeadings: string[];
+  };
+  inlineImages: WikiInlineImage[];
+  links: WikiLink[];
+  referencedPageIds: string[];
+}
+
+export interface WikiComment {
+  commentId: string;
+  author?: string;
+  createdDate?: string;
+  version?: number;
+  markdown: string;
+  text: string;
+  html?: string;
+  signals: WikiPageContext["signals"];
+  inlineImages: WikiInlineImage[];
+  links: WikiLink[];
+}
+
+export interface WikiReference {
+  pageId?: string;
+  url: string;
+  text: string;
+  status: "linked" | "fetched" | "permission_denied" | "not_found" | "error";
+  title?: string;
+  snippet?: string;
+  error?: string;
+}
+
+export interface WikiAsset {
+  kind: "inline_image" | "attachment";
+  title?: string;
+  id?: string;
+  mediaType?: string;
+  fileSize?: number;
+  url: string;
+  sectionTitle?: string;
+  alt?: string;
+}
+
+interface RawPageResult {
+  title: string;
+  pageId?: string;
+  space?: string;
+  version?: number;
+  html: string;
+  url: string;
+  source: "rest" | "html";
+}
+
+interface ConfluenceCommentResponse {
+  results?: Array<{
+    id: string;
+    body?: { view?: { value?: string }; storage?: { value?: string } };
+    version?: { number?: number };
+    history?: {
+      createdDate?: string;
+      createdBy?: { displayName?: string };
+    };
+  }>;
 }
 
 interface ConfluenceContentResponse {
@@ -129,25 +224,19 @@ export class ConfluenceClient {
   constructor(private readonly http = new WikiHttpClient()) {}
 
   async fetchWikiPage(input: FetchWikiPageInput): Promise<FetchWikiPageResult> {
-    const pageId = input.pageId ?? (input.url ? extractPageIdFromUrl(input.url) : undefined);
+    const raw = await this.fetchRawPage(input);
     const format = input.format ?? "markdown";
 
-    if (!pageId && !input.url) {
-      throw new Error("url 与 pageId 至少提供一个");
-    }
-
-    if (pageId) {
-      try {
-        return await this.fetchByRest(pageId, format);
-      } catch (error) {
-        if (error instanceof WikiHttpError && (error.status === 401 || error.status === 403 || error.status === 404)) {
-          throw error;
-        }
-        return this.fetchByHtml(input.url ?? `${WIKI_BASE_URL}/pages/viewpage.action?pageId=${pageId}`, format, pageId);
-      }
-    }
-
-    return this.fetchByHtml(input.url!, format);
+    return {
+      title: raw.title,
+      pageId: raw.pageId,
+      space: raw.space,
+      version: raw.version,
+      format,
+      body: convertBody(raw.html, format, raw.url),
+      referencedPageIds: referencedPageIds(raw.html),
+      source: raw.source
+    };
   }
 
   async searchWiki(keywordOrInput: string | SearchWikiInput, limit = 10): Promise<SearchWikiResult[]> {
@@ -179,7 +268,210 @@ export class ConfluenceClient {
     }));
   }
 
-  private async fetchByRest(pageId: string, format: OutputFormat): Promise<FetchWikiPageResult> {
+  async getWikiPageContext(input: FetchWikiPageInput & { includeHtml?: boolean }): Promise<WikiPageContext> {
+    const raw = await this.fetchRawPage(input);
+    const evidence = extractWikiEvidence(raw.html, raw.url);
+
+    return {
+      page: {
+        title: raw.title,
+        pageId: raw.pageId,
+        space: raw.space,
+        version: raw.version,
+        url: raw.url,
+        source: raw.source
+      },
+      content: {
+        markdown: htmlToMarkdown(raw.html, raw.url),
+        text: htmlToText(raw.html),
+        ...(input.includeHtml ? { html: normalizeWikiHtml(raw.html, raw.url) } : {})
+      },
+      structure: {
+        headings: evidence.headings,
+        tables: evidence.tables
+      },
+      signals: {
+        strikethrough: evidence.strikethrough,
+        uncertainKeywords: evidence.uncertainKeywords,
+        duplicateHeadings: evidence.duplicateHeadings
+      },
+      inlineImages: evidence.inlineImages,
+      links: evidence.links,
+      referencedPageIds: referencedPageIds(raw.html)
+    };
+  }
+
+  async getWikiComments(pageId: string, options: { limit?: number; includeHtml?: boolean } = {}): Promise<WikiComment[]> {
+    const limit = options.limit ?? 100;
+    const url = `${WIKI_BASE_URL}/rest/api/content/${encodeURIComponent(pageId)}/child/comment?expand=body.storage,body.view,version,history&limit=${limit}`;
+    const data = await this.http.getJson<ConfluenceCommentResponse>(url);
+
+    return (data.results ?? []).map((comment) => {
+      const html = comment.body?.view?.value ?? comment.body?.storage?.value ?? "";
+      const evidence = extractWikiEvidence(html, `${WIKI_BASE_URL}/pages/viewpage.action?pageId=${pageId}`);
+      return {
+        commentId: comment.id,
+        author: comment.history?.createdBy?.displayName,
+        createdDate: comment.history?.createdDate,
+        version: comment.version?.number,
+        markdown: htmlToMarkdown(html),
+        text: htmlToText(html),
+        ...(options.includeHtml ? { html: normalizeWikiHtml(html) } : {}),
+        signals: {
+          strikethrough: evidence.strikethrough,
+          uncertainKeywords: evidence.uncertainKeywords,
+          duplicateHeadings: evidence.duplicateHeadings
+        },
+        inlineImages: evidence.inlineImages,
+        links: evidence.links
+      };
+    });
+  }
+
+  async getWikiReferences(pageId: string, options: { fetch?: boolean; depth?: number } = {}): Promise<WikiReference[]> {
+    const context = await this.getWikiPageContext({ pageId });
+    const references = context.links
+      .filter((link) => link.pageId)
+      .map((link) => ({
+        pageId: link.pageId,
+        url: link.href,
+        text: link.text,
+        status: "linked" as const
+      }));
+
+    if (!options.fetch) {
+      return references;
+    }
+
+    return Promise.all(
+      references.map(async (reference) => {
+        try {
+          const referenced = await this.getWikiPageContext({ pageId: reference.pageId });
+          if (referenced.page.title === "没有权限" || referenced.content.text.includes("您没有查看此页面的权限")) {
+            return { ...reference, status: "permission_denied" as const, title: referenced.page.title };
+          }
+          return {
+            ...reference,
+            status: "fetched" as const,
+            title: referenced.page.title,
+            snippet: referenced.content.text.slice(0, 500)
+          };
+        } catch (error) {
+          if (error instanceof WikiHttpError && error.status === 404) {
+            return { ...reference, status: "not_found" as const, error: userFacingHttpError(error) };
+          }
+          return { ...reference, status: "error" as const, error: userFacingHttpError(error) };
+        }
+      })
+    );
+  }
+
+  async getWikiAssets(
+    pageId: string,
+    options: { includeInlineImages?: boolean; includeAttachments?: boolean } = {}
+  ): Promise<WikiAsset[]> {
+    const includeInlineImages = options.includeInlineImages ?? true;
+    const includeAttachments = options.includeAttachments ?? true;
+    const assets: WikiAsset[] = [];
+
+    if (includeInlineImages) {
+      const context = await this.getWikiPageContext({ pageId });
+      assets.push(
+        ...context.inlineImages.map((image) => ({
+          kind: "inline_image" as const,
+          url: image.url,
+          sectionTitle: image.sectionTitle,
+          alt: image.alt
+        }))
+      );
+    }
+
+    if (includeAttachments) {
+      const attachments = await this.getWikiAttachments(pageId);
+      assets.push(
+        ...attachments
+          .filter((attachment) => attachment.downloadUrl)
+          .map((attachment) => ({
+            kind: "attachment" as const,
+            title: attachment.title,
+            id: attachment.id,
+            mediaType: attachment.mediaType,
+            fileSize: attachment.fileSize,
+            url: attachment.downloadUrl!
+          }))
+      );
+    }
+
+    return assets;
+  }
+
+  async downloadWikiAsset(input: { url: string; outputDir: string }) {
+    const parsed = new URL(input.url);
+    if (parsed.hostname !== "wiki.imgo.tv") {
+      throw new Error("Only wiki.imgo.tv asset URLs are supported");
+    }
+
+    const { bytes, mediaType } = await this.http.getBinary(input.url);
+    await mkdir(input.outputDir, { recursive: true });
+    const filename = sanitizeFilename(decodeURIComponent(basename(parsed.pathname)) || "wiki-asset");
+    const localPath = join(input.outputDir, filename);
+    await writeFile(localPath, bytes);
+
+    return {
+      localPath,
+      sourceUrl: input.url,
+      mediaType,
+      bytes: bytes.length
+    };
+  }
+
+  async getWikiRequirementBundle(input: {
+    pageId: string;
+    includeComments?: boolean;
+    includeReferences?: boolean;
+    includeAssets?: boolean;
+    referenceDepth?: number;
+  }) {
+    const pageContext = await this.getWikiPageContext({ pageId: input.pageId });
+    const comments = input.includeComments ? await this.getWikiComments(input.pageId) : undefined;
+    const references = input.includeReferences
+      ? await this.getWikiReferences(input.pageId, { fetch: true, depth: input.referenceDepth ?? 1 })
+      : undefined;
+    const assets = input.includeAssets ? await this.getWikiAssets(input.pageId) : undefined;
+    const permissionIssues = references?.filter((reference) => reference.status === "permission_denied") ?? [];
+
+    return {
+      pageContext,
+      comments,
+      references,
+      assets,
+      permissionIssues,
+      evidenceSignals: pageContext.signals
+    };
+  }
+
+  private async fetchRawPage(input: FetchWikiPageInput): Promise<RawPageResult> {
+    const pageId = input.pageId ?? (input.url ? extractPageIdFromUrl(input.url) : undefined);
+
+    if (!pageId && !input.url) {
+      throw new Error("url 与 pageId 至少提供一个");
+    }
+
+    if (pageId) {
+      try {
+        return await this.fetchByRest(pageId);
+      } catch (error) {
+        if (error instanceof WikiHttpError && (error.status === 401 || error.status === 403 || error.status === 404)) {
+          throw error;
+        }
+        return this.fetchByHtml(input.url ?? `${WIKI_BASE_URL}/pages/viewpage.action?pageId=${pageId}`, pageId);
+      }
+    }
+
+    return this.fetchByHtml(input.url!);
+  }
+
+  private async fetchByRest(pageId: string): Promise<RawPageResult> {
     const url = `${WIKI_BASE_URL}/rest/api/content/${encodeURIComponent(
       pageId
     )}?expand=body.storage,body.view,version,space`;
@@ -192,14 +484,13 @@ export class ConfluenceClient {
       pageId: data.id,
       space: data.space?.key ?? data.space?.name,
       version: data.version?.number,
-      format,
-      body: convertBody(html, format, sourceUrl),
-      referencedPageIds: referencedPageIds(html),
+      html,
+      url: sourceUrl,
       source: "rest"
     };
   }
 
-  private async fetchByHtml(url: string, format: OutputFormat, knownPageId?: string): Promise<FetchWikiPageResult> {
+  private async fetchByHtml(url: string, knownPageId?: string): Promise<RawPageResult> {
     const html = await this.http.getText(url);
     const $ = cheerio.load(html);
     const title =
@@ -211,12 +502,15 @@ export class ConfluenceClient {
     return {
       title,
       pageId: knownPageId ?? extractPageIdFromUrl(url),
-      format,
-      body: convertBody(html, format, url),
-      referencedPageIds: referencedPageIds(html),
+      html,
+      url,
       source: "html"
     };
   }
+}
+
+function sanitizeFilename(value: string): string {
+  return value.replace(/[\\/:"*?<>|]+/g, "_").trim() || "wiki-asset";
 }
 
 export function convertBody(html: string, format: OutputFormat, sourceUrl: string): string {

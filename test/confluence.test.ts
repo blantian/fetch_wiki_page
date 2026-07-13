@@ -1,7 +1,10 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { cookieNamesFromHeader, requireWikiCookie } from "../src/cookie.js";
-import { htmlToMarkdown, htmlToText, referencedPageIds } from "../src/markdown.js";
+import { cookieNamesFromHeader, cookieSourceInfo, requireWikiCookie } from "../src/cookie.js";
+import { extractWikiEvidence, htmlToMarkdown, htmlToText, referencedPageIds } from "../src/markdown.js";
 import { buildSearchCql, extractPageIdFromUrl, wikiAbsoluteUrl } from "../src/confluence.js";
 import { WikiHttpClient, userFacingHttpError } from "../src/httpClient.js";
 import { wikiHealthPayload } from "../src/mcpServer.js";
@@ -31,6 +34,49 @@ describe("cookie handling", () => {
       "PHPSESSID"
     ]);
   });
+
+  it("reads WIKI_COOKIE_FILE before WIKI_COOKIE", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wiki-cookie-"));
+    const file = join(dir, "cookie.txt");
+    writeFileSync(file, "JSESSIONID=file; PHPSESSID=file2\n");
+
+    try {
+      expect(
+        requireWikiCookie({
+          WIKI_COOKIE_FILE: file,
+          WIKI_COOKIE: "JSESSIONID=env"
+        })
+      ).toBe("JSESSIONID=file; PHPSESSID=file2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports cookie source metadata without values", () => {
+    expect(
+      cookieSourceInfo({
+        WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def"
+      })
+    ).toEqual({
+      configured: true,
+      cookieSource: "env",
+      cookieFile: undefined,
+      cookieNames: ["JSESSIONID", "PHPSESSID"]
+    });
+  });
+
+  it("reports unreadable cookie files as missing", () => {
+    expect(
+      cookieSourceInfo({
+        WIKI_COOKIE_FILE: "/path/that/does/not/exist"
+      })
+    ).toEqual({
+      configured: false,
+      cookieSource: "missing",
+      cookieFile: "/path/that/does/not/exist",
+      cookieNames: []
+    });
+  });
 });
 
 describe("wiki HTTP client", () => {
@@ -58,9 +104,11 @@ describe("MCP health payload", () => {
     ).toEqual({
       configured: true,
       baseUrl: "https://wiki.imgo.tv",
+      cookieSource: "env",
+      cookieFile: undefined,
       cookieNames: ["JSESSIONID", "PHPSESSID", "ULPTOKEN"],
       sdk: "stdio",
-      tools: ["fetch_wiki_page", "search_wiki", "get_wiki_attachments", "wiki_health_check"]
+      tools: ["fetch_wiki_page", "search_wiki", "get_wiki_attachments", "wiki_health_check", "get_wiki_page_context", "get_wiki_comments", "get_wiki_references", "get_wiki_assets", "download_wiki_asset", "get_wiki_requirement_bundle"]
     });
   });
 
@@ -68,9 +116,11 @@ describe("MCP health payload", () => {
     expect(wikiHealthPayload({})).toEqual({
       configured: false,
       baseUrl: "https://wiki.imgo.tv",
+      cookieSource: "missing",
+      cookieFile: undefined,
       cookieNames: [],
       sdk: "stdio",
-      tools: ["fetch_wiki_page", "search_wiki", "get_wiki_attachments", "wiki_health_check"]
+      tools: ["fetch_wiki_page", "search_wiki", "get_wiki_attachments", "wiki_health_check", "get_wiki_page_context", "get_wiki_comments", "get_wiki_references", "get_wiki_assets", "download_wiki_asset", "get_wiki_requirement_bundle"]
     });
   });
 });
@@ -108,6 +158,29 @@ describe("confluence URL helpers", () => {
 });
 
 describe("markdown conversion", () => {
+  it("extracts headings, duplicate headings, links, images, strikethrough, and uncertainty keywords", () => {
+    const evidence = extractWikiEvidence(
+      `
+      <div id="main-content">
+        <h1>绘本</h1>
+        <h2>接口定义</h2>
+        <h2>接口定义</h2>
+        <p><s>旧广告跳过逻辑</s></p>
+        <p>获取接口是否支持，暂定方案，终端识别待定。</p>
+        <p><img src="/download/attachments/1/a.png" alt="原型图"></p>
+        <p><a href="/pages/viewpage.action?pageId=123">引用页</a></p>
+      </div>`,
+      "https://wiki.imgo.tv/pages/viewpage.action?pageId=1"
+    );
+
+    expect(evidence.headings.map((heading) => heading.text)).toEqual(["绘本", "接口定义", "接口定义"]);
+    expect(evidence.duplicateHeadings).toEqual(["接口定义"]);
+    expect(evidence.strikethrough.map((item) => item.text)).toEqual(["旧广告跳过逻辑"]);
+    expect(evidence.uncertainKeywords.map((item) => item.keyword)).toEqual(["待定", "暂定", "是否"]);
+    expect(evidence.inlineImages[0].url).toBe("https://wiki.imgo.tv/download/attachments/1/a.png");
+    expect(evidence.links[0].pageId).toBe("123");
+  });
+
   const html = `
     <div id="main-content">
       <h1>少儿模式（乐学版）</h1>

@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { fetch, type Response } from "undici";
 
 import { requireWikiCookie, wikiHeaders } from "./cookie.js";
@@ -79,6 +80,14 @@ export class WikiHttpClient {
   async getText(url: string): Promise<string> {
     const response = await this.request(url, "html");
     return response.text();
+  }
+
+  async getBinary(url: string): Promise<{ bytes: Buffer; mediaType?: string }> {
+    const response = await this.request(url, "html");
+    return {
+      bytes: Buffer.from(await response.arrayBuffer()),
+      mediaType: response.headers.get("content-type") ?? undefined
+    };
   }
 
   private async request(url: string, accept: "json" | "html"): Promise<Response> {
