@@ -1,0 +1,33 @@
+{
+  "name": "confluence-wiki-mcp-server",
+  "version": "0.1.0",
+  "description": "MCP stdio server for fetching Confluence Wiki pages as Markdown with cookie authentication.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "confluence-wiki-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "dev": "tsx src/index.ts"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.17.4",
+    "cheerio": "^1.0.0",
+    "turndown": "^7.2.0",
+    "turndown-plugin-gfm": "^1.0.2",
+    "undici": "^6.21.3",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.14",
+    "@types/turndown": "^5.0.5",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
