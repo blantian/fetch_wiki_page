@@ -2,8 +2,9 @@
 
 ## Changed Files
 
-- `src/cookie.ts` — Added `defaultWikiCookieFile()`, updated `resolveWikiCookie()` and `cookieSourceInfo()` for three-tier resolution.
-- `test/confluence.test.ts` — Added default path test, updated cookie source test to use temp file for determinism.
+- `src/cookie.ts` — Added `defaultWikiCookieFile()`, updated `resolveWikiCookie()`, `requireWikiCookie()`, and `cookieSourceInfo()` for three-tier resolution with injectable `defaultCookieFile` parameter.
+- `src/mcpServer.ts` — Forwarded optional `defaultCookieFile` parameter in `wikiHealthPayload()`.
+- `test/confluence.test.ts` — Added default path test, default-file-priority positive test, and `noDefaultCookie` injection to isolate all cookie tests from real home directory.
 - `README.md` — Replaced `~/.config/wiki-imgo` with `~/.config/cagent/wiki`, removed `WIKI_COOKIE_FILE` from default MCP examples, documented resolution order.
 
 ## Behavior Implemented
@@ -20,11 +21,14 @@ Cookie resolution order:
 - `cookieFile` as the default CAgent path when the default file is used
 - `cookieSource: "file"` for both cases, `"env"` for `WIKI_COOKIE`
 
+Tests are isolated from the real default cookie file via injectable `defaultCookieFile` parameter, so they pass regardless of whether `~/.config/cagent/wiki/cookie.txt` exists on the host machine.
+
 ## Verification Commands and Results
 
 ```
-npm test  →  25 tests passed (1 test file)
+npm test  →  26 tests passed (1 test file)
 npm run build  →  TypeScript build passed, no errors
+env HOME=/private/tmp/fetchwiki-home-with-cookie npm test  →  26 tests passed (default cookie file exists but does not interfere)
 ```
 
 ## Scope Checks
@@ -33,11 +37,11 @@ npm run build  →  TypeScript build passed, no errors
 - No Wiki parsing, search, attachment, bundle, Markdown, or download behavior changed
 - No Cookie values appear in test output, README examples, or errors
 - No OAuth, browser-cookie import, token refresh, or credential-writing added
-- Only planned files changed: `src/cookie.ts`, `test/confluence.test.ts`, `README.md`
+- Only planned files changed: `src/cookie.ts`, `src/mcpServer.ts`, `test/confluence.test.ts`, `README.md`
 
 ## Commit
 
-- **Hash:** `1623390`
+- **Hash:** `42ee61576f68d7a48cb29bc2e07cb8c54da03f33`
 - **Branch:** `main`
 - **Push status:** Not pushed
-- **Message:** `feat(config): use cagent wiki cookie file`
+- **Message:** `fix(test): isolate cookie tests from real default file path`
