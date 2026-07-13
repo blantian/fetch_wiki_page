@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 export type EnvLike = Record<string, string | undefined>;
 
@@ -20,10 +22,19 @@ function readCookieFile(path: string): string | undefined {
   }
 }
 
+export function defaultWikiCookieFile(): string {
+  return join(homedir(), ".config", "cagent", "wiki", "cookie.txt");
+}
+
 export function resolveWikiCookie(env: EnvLike = process.env): string | undefined {
-  const cookieFile = env.WIKI_COOKIE_FILE?.trim();
-  if (cookieFile) {
-    return readCookieFile(cookieFile);
+  const explicitCookieFile = env.WIKI_COOKIE_FILE?.trim();
+  if (explicitCookieFile) {
+    return readCookieFile(explicitCookieFile);
+  }
+
+  const defaultCookie = readCookieFile(defaultWikiCookieFile());
+  if (defaultCookie) {
+    return defaultCookie;
   }
 
   const cookie = env.WIKI_COOKIE?.trim();
@@ -43,14 +54,18 @@ export function requireWikiCookie(env: EnvLike = process.env): string {
 }
 
 export function cookieSourceInfo(env: EnvLike = process.env): CookieSourceInfo {
-  const cookieFile = env.WIKI_COOKIE_FILE?.trim();
-  const cookie = resolveWikiCookie(env);
+  const explicitCookieFile = env.WIKI_COOKIE_FILE?.trim();
+  const defaultCookieFile = defaultWikiCookieFile();
+  const explicitCookie = explicitCookieFile ? readCookieFile(explicitCookieFile) : undefined;
+  const defaultCookie = explicitCookieFile ? undefined : readCookieFile(defaultCookieFile);
+  const envCookie = explicitCookieFile || defaultCookie ? undefined : env.WIKI_COOKIE?.trim();
+  const cookie = explicitCookie ?? defaultCookie ?? envCookie;
 
   if (cookie) {
     return {
       configured: true,
-      cookieSource: cookieFile ? "file" : "env",
-      cookieFile: cookieFile || undefined,
+      cookieSource: explicitCookie || defaultCookie ? "file" : "env",
+      cookieFile: explicitCookieFile || (defaultCookie ? defaultCookieFile : undefined),
       cookieNames: cookieNamesFromHeader(cookie)
     };
   }
@@ -58,7 +73,7 @@ export function cookieSourceInfo(env: EnvLike = process.env): CookieSourceInfo {
   return {
     configured: false,
     cookieSource: "missing",
-    cookieFile: cookieFile || undefined,
+    cookieFile: explicitCookieFile || undefined,
     cookieNames: []
   };
 }

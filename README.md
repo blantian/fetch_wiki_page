@@ -27,11 +27,7 @@ Node.js 需要 18 或更高版本。
 
 ## 配置 Cookie
 
-从已登录 `https://wiki.imgo.tv` 的浏览器会话复制 Cookie，配置为标准 Cookie 字符串：
-
-```bash
-export WIKI_COOKIE='JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx'
-```
+从已登录 `https://wiki.imgo.tv` 的浏览器会话复制 Cookie，保存为标准 Cookie 字符串。推荐使用默认 CAgent 路径，避免把会过期的 Cookie 写死在 MCP Client 配置里：
 
 关键 Cookie 包括：
 
@@ -43,24 +39,29 @@ export WIKI_COOKIE='JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=
 
 不要把真实 Cookie 写入源码或提交到仓库。
 
-推荐使用动态 Cookie 文件：
-
 ```bash
-mkdir -p ~/.config/wiki-imgo
-printf '%s\n' 'JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx' > ~/.config/wiki-imgo/cookie.txt
-chmod 600 ~/.config/wiki-imgo/cookie.txt
+mkdir -p ~/.config/cagent/wiki
+printf '%s\n' 'JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx' > ~/.config/cagent/wiki/cookie.txt
+chmod 600 ~/.config/cagent/wiki/cookie.txt
 ```
 
-Codex MCP 配置中使用 `WIKI_COOKIE_FILE`：
+Cookie 解析顺序：
+
+1. `WIKI_COOKIE_FILE`（显式覆盖）
+2. `~/.config/cagent/wiki/cookie.txt`（默认 CAgent 路径）
+3. `WIKI_COOKIE` 环境变量
+4. 未配置 Cookie 报错
+
+MCP Client 配置中通常不需要写任何 Cookie 环境变量，服务会自动读取默认路径。如果使用自定义路径，才需要 `WIKI_COOKIE_FILE`：
 
 ```json
 "env": {
-  "WIKI_COOKIE_FILE": "/Users/buluesky/.config/wiki-imgo/cookie.txt",
+  "WIKI_COOKIE_FILE": "/custom/path/wiki-cookie.txt",
   "WIKI_REQUEST_TIMEOUT_MS": "15000"
 }
 ```
 
-`WIKI_COOKIE_FILE` 优先级高于 `WIKI_COOKIE`，每次 Wiki 请求前重新读取文件内容。
+服务会在每次 Wiki 请求前重新读取 Cookie 文件，因此浏览器 Cookie 刷新后只需要更新文件，不需要改 Codex 或 Claude Desktop 的 MCP 配置。
 
 ## Claude Desktop 配置示例
 
@@ -71,7 +72,7 @@ Codex MCP 配置中使用 `WIKI_COOKIE_FILE`：
       "command": "node",
       "args": ["/absolute/path/to/confluence-wiki-mcp-server/dist/index.js"],
       "env": {
-        "WIKI_COOKIE": "JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx"
+        "WIKI_REQUEST_TIMEOUT_MS": "15000"
       }
     }
   }
@@ -87,7 +88,7 @@ Codex MCP 配置中使用 `WIKI_COOKIE_FILE`：
       "command": "npx",
       "args": ["tsx", "/absolute/path/to/confluence-wiki-mcp-server/src/index.ts"],
       "env": {
-        "WIKI_COOKIE": "JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx"
+        "WIKI_REQUEST_TIMEOUT_MS": "15000"
       }
     }
   }
@@ -103,7 +104,6 @@ Codex MCP 配置中使用 `WIKI_COOKIE_FILE`：
       "command": "node",
       "args": ["/Users/buluesky/mcp/fetch_wiki_page/dist/index.js"],
       "env": {
-        "WIKI_COOKIE": "JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx",
         "WIKI_REQUEST_TIMEOUT_MS": "15000"
       }
     }

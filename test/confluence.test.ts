@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { cookieNamesFromHeader, cookieSourceInfo, requireWikiCookie } from "../src/cookie.js";
+import { cookieNamesFromHeader, cookieSourceInfo, defaultWikiCookieFile, requireWikiCookie } from "../src/cookie.js";
 import { extractWikiEvidence, htmlToMarkdown, htmlToText, referencedPageIds } from "../src/markdown.js";
 import { buildSearchCql, extractPageIdFromUrl, wikiAbsoluteUrl } from "../src/confluence.js";
 import { WikiHttpClient, userFacingHttpError } from "../src/httpClient.js";
@@ -52,17 +52,26 @@ describe("cookie handling", () => {
     }
   });
 
-  it("reports cookie source metadata without values", () => {
-    expect(
-      cookieSourceInfo({
-        WIKI_COOKIE: "JSESSIONID=abc; PHPSESSID=def"
-      })
-    ).toEqual({
-      configured: true,
-      cookieSource: "env",
-      cookieFile: undefined,
-      cookieNames: ["JSESSIONID", "PHPSESSID"]
-    });
+  it("reports cookie source metadata with explicit WIKI_COOKIE_FILE", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wiki-cookie-"));
+    const file = join(dir, "cookie.txt");
+    writeFileSync(file, "JSESSIONID=abc; PHPSESSID=def\n");
+
+    try {
+      expect(
+        cookieSourceInfo({
+          WIKI_COOKIE_FILE: file,
+          WIKI_COOKIE: "JSESSIONID=env"
+        })
+      ).toEqual({
+        configured: true,
+        cookieSource: "file",
+        cookieFile: file,
+        cookieNames: ["JSESSIONID", "PHPSESSID"]
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reports unreadable cookie files as missing", () => {
@@ -76,6 +85,10 @@ describe("cookie handling", () => {
       cookieFile: "/path/that/does/not/exist",
       cookieNames: []
     });
+  });
+
+  it("returns the standard cagent default cookie path", () => {
+    expect(defaultWikiCookieFile()).toContain(".config/cagent/wiki/cookie.txt");
   });
 });
 
