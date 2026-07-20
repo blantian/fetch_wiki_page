@@ -1,192 +1,125 @@
 # Confluence Wiki MCP Server
 
-一个基于 TypeScript、`@modelcontextprotocol/sdk` 和 stdio transport 的 MCP Server，用预置 Cookie 访问 `https://wiki.imgo.tv`，抓取 Confluence 需求文档并返回 Markdown、HTML 或纯文本。
+## 项目简介
 
-## 标准 MCP 状态
-
-这是一个 stdio transport 的 MCP Server，基于 `@modelcontextprotocol/sdk` 注册 `tools/list` 和 `tools/call`，适合本地 Codex、Claude Desktop 等 MCP Client 使用。当前不提供 HTTP/SSE transport。
+面向 macOS 的 Confluence Wiki 内容获取 MCP 服务器，通过托管 Chrome Profile 自动管理认证，无需手动配置 Cookie。
 
 ## 功能
 
-- `fetch_wiki_page`：通过 `pageId` 或页面 URL 获取正文，优先走 Confluence REST API，失败时降级抓 HTML。
-- `search_wiki`：通过 CQL 关键词检索 Wiki。支持 `space` 和 `titleOnly` 可选参数，便于缩小搜索范围。
-- `get_wiki_attachments`：列出页面附件，便于获取原型图、截图等资源。
-- `wiki_health_check`：本地检查 Cookie 是否配置、列出 Cookie 名称和工具清单，不访问网络。
-- Markdown 转换保留 GFM 表格，图片链接会转成完整 `https://wiki.imgo.tv/...` URL。
-- 401/403/404 和网络异常会返回结构化错误文本，不会让 MCP 进程崩溃。
-- 支持 `WIKI_REQUEST_TIMEOUT_MS` 配置 Wiki 请求超时时间，默认 15000ms。
+- 获取 Confluence Wiki 页面正文，支持 Markdown、HTML 和纯文本格式
+- 按关键词检索 Wiki 内容，支持限定 Space 和标题搜索
+- 获取页面附件、评论、引用和资源列表
+- 聚合获取完整需求证据包（上下文、评论、引用、资产）
+- 托管 Chrome Profile 自动登录，无需手动复制 Cookie
+- 仅访问 `wiki.imgo.tv`，凭据永不离开本地
+
+## 系统要求
+
+- macOS
+- Node.js 18.17 及以上
+- Google Chrome（已安装）
 
 ## 安装
 
 ```bash
-npm install
-npm run build
+npm install -g confluence-wiki-mcp-server
 ```
 
-Node.js 需要 18 或更高版本。
+安装后可通过 `confluence-wiki-mcp` 命令使用。
 
-## 配置 Cookie
-
-从已登录 `https://wiki.imgo.tv` 的浏览器会话复制 Cookie，保存为标准 Cookie 字符串。推荐使用默认 CAgent 路径，避免把会过期的 Cookie 写死在 MCP Client 配置里：
-
-关键 Cookie 包括：
-
-- `JSESSIONID`
-- `PHPSESSID`
-- `ULPTOKEN`
-- `think_language`
-- `**URL**`
-
-不要把真实 Cookie 写入源码或提交到仓库。
+## 首次登录
 
 ```bash
-mkdir -p ~/.config/cagent/wiki
-printf '%s\n' 'JSESSIONID=xxx; PHPSESSID=xxx; ULPTOKEN=xxx; think_language=zh; **URL**=xxx' > ~/.config/cagent/wiki/cookie.txt
-chmod 600 ~/.config/cagent/wiki/cookie.txt
+confluence-wiki-mcp auth login
+confluence-wiki-mcp auth status
 ```
 
-Cookie 解析顺序：
+首次运行打开独立的本地 Chrome Profile，完成一次交互式 Wiki 登录。后续 MCP 进程自动重用会话，正常工具调用不会打开可见浏览器。认证仅使用托管 Chrome Profile，不需要也不支持通过环境变量或文件配置凭据。
 
-1. `WIKI_COOKIE_FILE`（显式覆盖）
-2. `~/.config/cagent/wiki/cookie.txt`（默认 CAgent 路径）
-3. `WIKI_COOKIE` 环境变量
-4. 未配置 Cookie 报错
-
-MCP Client 配置中通常不需要写任何 Cookie 环境变量，服务会自动读取默认路径。如果使用自定义路径，才需要 `WIKI_COOKIE_FILE`：
-
-```json
-"env": {
-  "WIKI_COOKIE_FILE": "/custom/path/wiki-cookie.txt",
-  "WIKI_REQUEST_TIMEOUT_MS": "15000"
-}
+```bash
+confluence-wiki-mcp auth logout --confirm
 ```
 
-服务会在每次 Wiki 请求前重新读取 Cookie 文件，因此浏览器 Cookie 刷新后只需要更新文件，不需要改 Codex 或 Claude Desktop 的 MCP 配置。
+登出需要 `--confirm` 确认，仅删除托管的标记 Profile。
 
-## Claude Desktop 配置示例
+## MCP 配置
 
 ```json
 {
   "mcpServers": {
     "wiki-imgo": {
-      "command": "node",
-      "args": ["/absolute/path/to/confluence-wiki-mcp-server/dist/index.js"],
-      "env": {
-        "WIKI_REQUEST_TIMEOUT_MS": "15000"
-      }
+      "type": "stdio",
+      "command": "confluence-wiki-mcp",
+      "args": []
     }
   }
 }
 ```
 
-开发期也可以直接用 `tsx`：
+此配置适用于 cc-switch 导入。
 
-```json
-{
-  "mcpServers": {
-    "wiki-imgo-dev": {
-      "command": "npx",
-      "args": ["tsx", "/absolute/path/to/confluence-wiki-mcp-server/src/index.ts"],
-      "env": {
-        "WIKI_REQUEST_TIMEOUT_MS": "15000"
-      }
-    }
-  }
-}
-```
+## 工具
 
-## Codex MCP 配置示例
+| 工具 | 说明 |
+|---|---|
+| `fetch_wiki_page` | 获取指定 Confluence Wiki 页面并返回 Markdown、HTML 或纯文本正文 |
+| `search_wiki` | 按关键词检索 Confluence Wiki，返回标题、pageId 和页面 URL |
+| `get_wiki_attachments` | 列出指定 Confluence 页面附件，适合查找原型图、截图等文件 |
+| `wiki_health_check` | 返回本地托管认证状态并列出可用工具，不访问网络 |
+| `get_wiki_page_context` | 获取 Wiki 页面证据上下文：正文、标题结构、表格、链接、图片、删除线和不确定关键词信号 |
+| `get_wiki_comments` | 获取 Confluence 页面评论列表，返回评论正文、作者、时间和 evidence signals |
+| `get_wiki_references` | 获取 Wiki 页面引用的其他页面链接，可选抓取被引用页面的标题和摘要 |
+| `get_wiki_assets` | 列出 Wiki 页面的内嵌图片和附件，返回 URL、媒体类型和文件大小 |
+| `download_wiki_asset` | 下载 Wiki 附件或图片到本地目录。仅支持 wiki.imgo.tv 域名 |
+| `get_wiki_requirement_bundle` | 聚合获取 Wiki 页面的完整 evidence bundle：上下文、评论、引用、资产和权限问题 |
+| `wiki_auth_login` | 打开专属 Chrome Profile 进行交互式 Wiki 登录 |
+| `wiki_auth_status` | 探测并报告托管认证状态，不返回凭据值 |
+| `wiki_auth_logout` | 登出并删除托管 Profile，需要 `confirm=true` 确认 |
 
-```json
-{
-  "mcpServers": {
-    "wiki-imgo": {
-      "command": "node",
-      "args": ["/Users/buluesky/mcp/fetch_wiki_page/dist/index.js"],
-      "env": {
-        "WIKI_REQUEST_TIMEOUT_MS": "15000"
-      }
-    }
-  }
-}
-```
+## 使用规范
 
-## 本地部署给 Codex 使用
+- 不得在日志、异常或 MCP 响应中记录或输出凭据信息。
+- `wiki_health_check` 为本地检查，不访问网络，不探测服务端。
+- `wiki_auth_status` 可主动探测 Profile 状态，但返回的快照永远不含凭据值。
+- 登出必须调用 `wiki_auth_logout` 并传 `confirm=true`，或 CLI `--confirm`，仅删除托管的标记 Profile。
+- 认证仅作用于 `wiki.imgo.tv` 及 `.wiki.imgo.tv` 域名，不会访问其他站点。
+- 401/403 响应会自动标记认证失效，提示运行 `confluence-wiki-mcp auth login`。
+- 托管 Chrome Profile 仅存在于本地 `~/Library/Application Support/confluence-wiki-mcp/browser-profile`；认证凭据从不通过 MCP 网络传输。
 
-1. 安装依赖并验证：
+## 常见错误
+
+| 状态 | 说明 | 处理 |
+|---|---|---|
+| `auth_required` | 凭据无效或过期 | 运行 `confluence-wiki-mcp auth login` |
+| `unsupported_platform` | 仅在 macOS 支持 | 使用 macOS 设备 |
+| `dependency_missing` | Chrome 不可用或 playwright-core 缺失 | 确保 Google Chrome 已安装，重新安装本包 |
+| `profile_locked` | 托管 Profile 被其他进程占用 | 等待完成后重试 |
+| `cancelled` | 登录窗口在认证完成前关闭 | 重新运行 `confluence-wiki-mcp auth login` |
+| `timed_out` | 登录窗口 5 分钟内未完成认证 | 重新运行 `confluence-wiki-mcp auth login` |
+| `failed` | 认证命令执行失败 | 检查 Chrome 是否安装，重试 |
+
+## 开发验证
 
 ```bash
-npm install
+npm ci
 npm test
 npm run build
+npm pack --dry-run
 ```
 
-2. 在 Codex MCP 配置中添加（参考上方 Codex MCP 配置示例）。
+开发验证包含完整自动化测试套件和构建检查。交互式 macOS Chrome 登录为外部手工验证项，无法在 CI 中覆盖。
 
-3. 重启或刷新 Codex 的 MCP 连接。
+### npm Trusted Publishing 前置条件
 
-4. 先调用 `wiki_health_check`，确认 `configured: true`。
+正式发布使用 `release.yml` 工作流通过 OIDC Trusted Publishing 发布到 npm，附带 provenance 证明。首次发布前需满足以下前置条件：
 
-5. 再调用 `search_wiki`：
+1. 创建公开 GitHub 仓库，推送默认分支，确保 `.github/workflows/release.yml` 已包含在仓库中。
+2. 使用可控的临时凭据发布一个受审计的启动包（如 `0.1.0`），该启动包发布不创建 GitHub Release。
+3. 在 npm 包设置中配置 Trusted Publisher：工作流文件名为 `release.yml`，环境为 `npm`，允许 `npm publish`。
+4. 上述步骤完成后，创建 `v0.2.0` GitHub Release 以触发 OIDC 自动发布。
 
-```json
-{
-  "keyword": "绘本",
-  "limit": 3,
-  "space": "ATAP"
-}
-```
+请勿在发布工作流中添加 npm token 或其他仓库密钥。
 
-## Wiki Evidence API
+## 许可证
 
-这些工具只返回证据，不判断需求是否应该实现。需求取舍由 Codex、Claude Code 或其他 coding agent 完成。
-
-- `get_wiki_page_context` — 获取页面完整上下文：正文、标题结构、表格、链接、图片、删除线和不确定关键词信号。
-- `get_wiki_comments` — 获取页面评论，每条评论包含正文、作者、时间和独立的 evidence signals。
-- `get_wiki_references` — 获取页面引用的其他 Wiki 页面，可选抓取被引用页面的标题和摘要。权限拒绝的引用不会被静默丢弃。
-- `get_wiki_assets` — 列出页面内嵌图片和附件资源。
-- `download_wiki_asset` — 下载指定 Wiki 资源到本地目录。
-- `get_wiki_requirement_bundle` — 聚合获取完整 evidence bundle，一次性拉取上下文、评论、引用、资产和权限问题列表。
-
-## 与 lanhu-mcp 协同
-
-本项目不调用也不修改 `lanhu-mcp`。推荐 coding agent 工作流：
-
-1. 使用本 MCP 获取 Wiki evidence bundle。
-2. 模型从证据中识别 Lanhu URL、设计名或页面关键词。
-3. 使用 `lanhu-mcp` 获取设计图、HTML/CSS 和切图。
-4. 模型生成 `implementation-context.md`。
-5. coding agent 根据需求证据和设计证据实现。
-
-## 工具示例
-
-```json
-{
-  "pageId": "121145359",
-  "format": "markdown"
-}
-```
-
-`fetch_wiki_page` 返回结构：
-
-```json
-{
-  "title": "少儿模式（乐学版）",
-  "pageId": "121145359",
-  "space": "...",
-  "version": 1,
-  "format": "markdown",
-  "body": "...",
-  "referencedPageIds": ["..."],
-  "source": "rest"
-}
-```
-
-## 开发
-
-```bash
-npm test
-npm run build
-```
-
-测试覆盖 Cookie 读取、页面 ID/URL 处理、正文提取、GFM 表格转换、图片 URL 绝对化和引用页面 ID 提取。
+MIT
