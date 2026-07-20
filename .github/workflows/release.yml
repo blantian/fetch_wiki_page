@@ -70,6 +70,50 @@ jobs:
           npm pack --pack-destination release-artifact
           test "$(find release-artifact -maxdepth 1 -type f -name '*.tgz' | wc -l | tr -d ' ')" = "1"
 
+      - name: Verify packed release artifact
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          fail() {
+            printf '%s\n' 'Release artifact verification failed.' >&2
+            exit 1
+          }
+          PACKAGE_TARBALLS=(release-artifact/*.tgz)
+          test "${#PACKAGE_TARBALLS[@]}" -eq 1 || fail
+          PACKAGE_TARBALL="${PACKAGE_TARBALLS[0]}"
+          test -f "$PACKAGE_TARBALL" || fail
+          ARTIFACT_METADATA_DIR="$(mktemp -d)" || fail
+          tar -xOf "$PACKAGE_TARBALL" package/package.json \
+            > "$ARTIFACT_METADATA_DIR/package.json" 2>/dev/null || fail
+          tar -xOf "$PACKAGE_TARBALL" package/server.json \
+            > "$ARTIFACT_METADATA_DIR/server.json" 2>/dev/null || fail
+          export ARTIFACT_PACKAGE_JSON="$ARTIFACT_METADATA_DIR/package.json"
+          export ARTIFACT_SERVER_JSON="$ARTIFACT_METADATA_DIR/server.json"
+          node --input-type=module <<'NODE'
+          import { readFileSync } from "node:fs";
+
+          try {
+            const pkg = JSON.parse(readFileSync(process.env.ARTIFACT_PACKAGE_JSON, "utf8"));
+            const server = JSON.parse(readFileSync(process.env.ARTIFACT_SERVER_JSON, "utf8"));
+            const valid =
+              pkg.name === "confluence-wiki-mcp-server" &&
+              typeof pkg.version === "string" &&
+              process.env.RELEASE_TAG === `v${pkg.version}` &&
+              server.name === "io.github.buluesky/confluence-wiki-mcp" &&
+              server.version === pkg.version &&
+              Array.isArray(server.packages) &&
+              server.packages.length === 1 &&
+              server.packages[0].identifier === pkg.name &&
+              server.packages[0].registryType === "npm" &&
+              server.packages[0].version === pkg.version &&
+              server.packages[0].transport.type === "stdio";
+            if (!valid) throw new Error();
+          } catch {
+            console.error("Release artifact verification failed.");
+            process.exit(1);
+          }
+          NODE
+
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: npm-package
@@ -99,10 +143,47 @@ jobs:
           name: npm-package
           path: release-artifact
 
-      - name: Publish exact package artifact
+      - name: Verify and publish exact package artifact
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          fail() {
+            printf '%s\n' 'Release artifact verification failed.' >&2
+            exit 1
+          }
           PACKAGE_TARBALLS=(release-artifact/*.tgz)
-          test "${#PACKAGE_TARBALLS[@]}" -eq 1
+          test "${#PACKAGE_TARBALLS[@]}" -eq 1 || fail
           PACKAGE_TARBALL="${PACKAGE_TARBALLS[0]}"
-          test -f "$PACKAGE_TARBALL"
+          test -f "$PACKAGE_TARBALL" || fail
+          ARTIFACT_METADATA_DIR="$(mktemp -d)" || fail
+          tar -xOf "$PACKAGE_TARBALL" package/package.json \
+            > "$ARTIFACT_METADATA_DIR/package.json" 2>/dev/null || fail
+          tar -xOf "$PACKAGE_TARBALL" package/server.json \
+            > "$ARTIFACT_METADATA_DIR/server.json" 2>/dev/null || fail
+          export ARTIFACT_PACKAGE_JSON="$ARTIFACT_METADATA_DIR/package.json"
+          export ARTIFACT_SERVER_JSON="$ARTIFACT_METADATA_DIR/server.json"
+          node --input-type=module <<'NODE'
+          import { readFileSync } from "node:fs";
+
+          try {
+            const pkg = JSON.parse(readFileSync(process.env.ARTIFACT_PACKAGE_JSON, "utf8"));
+            const server = JSON.parse(readFileSync(process.env.ARTIFACT_SERVER_JSON, "utf8"));
+            const valid =
+              pkg.name === "confluence-wiki-mcp-server" &&
+              typeof pkg.version === "string" &&
+              process.env.RELEASE_TAG === `v${pkg.version}` &&
+              server.name === "io.github.buluesky/confluence-wiki-mcp" &&
+              server.version === pkg.version &&
+              Array.isArray(server.packages) &&
+              server.packages.length === 1 &&
+              server.packages[0].identifier === pkg.name &&
+              server.packages[0].registryType === "npm" &&
+              server.packages[0].version === pkg.version &&
+              server.packages[0].transport.type === "stdio";
+            if (!valid) throw new Error();
+          } catch {
+            console.error("Release artifact verification failed.");
+            process.exit(1);
+          }
+          NODE
           npm publish "$PACKAGE_TARBALL" --provenance --access public

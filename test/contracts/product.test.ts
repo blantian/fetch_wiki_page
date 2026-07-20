@@ -41,6 +41,8 @@ describe("published product contract", () => {
     const license = readFileSync("LICENSE", "utf8");
     const gitignore = readFileSync(".gitignore", "utf8").split(/\r?\n/);
 
+    expect(pkg.engines.node).toBe(">=18.17");
+    expect(pkg.devDependencies.yaml).toMatch(/^\^2\./);
     expect(pkg.license).toBe("MIT");
     expect(pkg.repository).toEqual({
       type: "git",
