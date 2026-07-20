@@ -13,6 +13,51 @@ export interface CliDeps {
   stderr(value: string): void;
 }
 
+export interface SignalRegistrar {
+  once(signal: NodeJS.Signals, listener: () => void): void;
+  off(signal: NodeJS.Signals, listener: () => void): void;
+  exit(code: number): void;
+}
+
+const processSignalRegistrar: SignalRegistrar = {
+  once: (signal, listener) => { process.once(signal, listener); },
+  off: (signal, listener) => { process.off(signal, listener); },
+  exit: (code) => { process.exit(code); },
+};
+
+/** Register process cleanup without writing to stdio or retaining stale signal listeners. */
+export function registerAuthShutdown(
+  auth: Pick<ManagedBrowserAuth, "shutdown">,
+  registrar: SignalRegistrar = processSignalRegistrar
+): () => void {
+  let active = true;
+  let shutdownStarted = false;
+  const onSigint = (): void => { onSignal("SIGINT"); };
+  const onSigterm = (): void => { onSignal("SIGTERM"); };
+  const dispose = (): void => {
+    if (!active) return;
+    active = false;
+    registrar.off("SIGINT", onSigint);
+    registrar.off("SIGTERM", onSigterm);
+  };
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (!active || shutdownStarted) return;
+    shutdownStarted = true;
+    dispose();
+    void auth.shutdown()
+      .catch(() => {
+        // Signal cleanup failures must never leak internal details to stdio.
+      })
+      .finally(() => {
+        registrar.exit(signal === "SIGINT" ? 130 : 143);
+      });
+  };
+
+  registrar.once("SIGINT", onSigint);
+  registrar.once("SIGTERM", onSigterm);
+  return dispose;
+}
+
 interface CommandResult {
   code: number;
   payload: Record<string, unknown>;

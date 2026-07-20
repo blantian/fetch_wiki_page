@@ -5,8 +5,10 @@ import {
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { z } from "zod";
 
-import { AuthRequiredError } from "./auth/index.js";
+import { getManagedAuth, type ManagedBrowserAuth } from "./auth/manager.js";
+import type { AuthResolver, AuthSnapshot } from "./auth/models.js";
 import { ConfluenceClient, toStructuredError, WIKI_BASE_URL } from "./confluence.js";
+import { WikiHttpClient } from "./httpClient.js";
 
 const TOOL_NAMES = [
   "fetch_wiki_page",
@@ -18,17 +20,85 @@ const TOOL_NAMES = [
   "get_wiki_references",
   "get_wiki_assets",
   "download_wiki_asset",
-  "get_wiki_requirement_bundle"
+  "get_wiki_requirement_bundle",
+  "wiki_auth_login",
+  "wiki_auth_status",
+  "wiki_auth_logout"
 ] as const;
 
-export function wikiHealthPayload() {
+export type McpAuth = Pick<
+  ManagedBrowserAuth,
+  "startLogin" | "status" | "statusNow" | "logout"
+>;
+
+export type McpContentClient = Pick<
+  ConfluenceClient,
+  | "fetchWikiPage"
+  | "searchWiki"
+  | "getWikiAttachments"
+  | "getWikiPageContext"
+  | "getWikiComments"
+  | "getWikiReferences"
+  | "getWikiAssets"
+  | "downloadWikiAsset"
+  | "getWikiRequirementBundle"
+>;
+
+export interface McpServerDeps {
+  auth: McpAuth;
+  contentClient: McpContentClient;
+}
+
+export interface ProductionMcpFactories {
+  getAuth(): ManagedBrowserAuth;
+  createHttpClient(auth: AuthResolver): WikiHttpClient;
+  createContentClient(http: WikiHttpClient): ConfluenceClient;
+}
+
+export interface ProductionMcpRuntime {
+  auth: ManagedBrowserAuth;
+  server: Server;
+}
+
+/** Compose production dependencies once so CLI and MCP requests share one auth lifecycle. */
+export function createProductionMcpRuntime(
+  overrides: Partial<ProductionMcpFactories> = {}
+): ProductionMcpRuntime {
+  const auth = (overrides.getAuth ?? getManagedAuth)();
+  const http = (overrides.createHttpClient ?? ((resolver) => new WikiHttpClient(resolver)))(auth);
+  const contentClient = (
+    overrides.createContentClient ?? ((client) => new ConfluenceClient(client))
+  )(http);
   return {
-    configured: false,
+    auth,
+    server: createMcpServer({ auth, contentClient }),
+  };
+}
+
+function safeSnapshot(snapshot: AuthSnapshot): Record<string, unknown> {
+  const safe: Record<string, unknown> = {
+    status: snapshot.status,
+    authenticated: snapshot.authenticated,
+    source: snapshot.source,
+    cookieNames: [...snapshot.cookieNames],
+  };
+  if (snapshot.sessionId !== undefined) safe.sessionId = snapshot.sessionId;
+  if (snapshot.message !== undefined) safe.message = snapshot.message;
+  return safe;
+}
+
+function safeLogoutResult(result: { status: string; message?: string }): Record<string, unknown> {
+  const safe: Record<string, unknown> = { status: result.status };
+  if (result.message !== undefined) safe.message = result.message;
+  return safe;
+}
+
+export function wikiHealthPayload(snapshot: AuthSnapshot) {
+  return {
     baseUrl: WIKI_BASE_URL,
-    cookieSource: "missing" as const,
-    cookieNames: [] as string[],
     sdk: "stdio",
-    tools: [...TOOL_NAMES]
+    tools: [...TOOL_NAMES],
+    managedAuth: safeSnapshot(snapshot),
   };
 }
 
@@ -90,15 +160,12 @@ const getWikiRequirementBundleSchema = z.object({
   referenceDepth: z.number().int().min(1).max(2).default(1)
 });
 
-export function createMcpServer(client?: ConfluenceClient): Server {
-  const contentClient = (): ConfluenceClient => {
-    if (!client) {
-      throw new AuthRequiredError(
-        "Authentication is required. Run confluence-wiki-mcp auth login to sign in."
-      );
-    }
-    return client;
-  };
+const authLoginSchema = z.object({}).strict();
+const authStatusSchema = z.object({}).strict();
+const authLogoutSchema = z.object({ confirm: z.boolean().default(false) }).strict();
+const AUTH_TOOL_NAMES = new Set(["wiki_auth_login", "wiki_auth_status", "wiki_auth_logout"]);
+
+export function createMcpServer({ auth, contentClient }: McpServerDeps): Server {
 
   const server = new Server(
     {
@@ -180,7 +247,7 @@ export function createMcpServer(client?: ConfluenceClient): Server {
       },
       {
         name: "wiki_health_check",
-        description: "本地配置检查工具，验证 Wiki Cookie 是否已配置并列出可用的工具，不访问网络。",
+        description: "返回本地托管认证状态并列出可用工具，不访问网络。",
         inputSchema: {
           type: "object",
           properties: {}
@@ -264,6 +331,35 @@ export function createMcpServer(client?: ConfluenceClient): Server {
           },
           required: ["pageId"]
         }
+      },
+      {
+        name: "wiki_auth_login",
+        description: "打开专属 Chrome Profile 进行交互式 Wiki 登录。",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false
+        }
+      },
+      {
+        name: "wiki_auth_status",
+        description: "探测并报告托管认证状态，不返回凭据值。",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false
+        }
+      },
+      {
+        name: "wiki_auth_logout",
+        description: "登出并删除托管 Profile，需要 confirm=true 确认。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            confirm: { type: "boolean", default: false }
+          },
+          additionalProperties: false
+        }
       }
     ]
   }));
@@ -274,55 +370,78 @@ export function createMcpServer(client?: ConfluenceClient): Server {
     try {
       if (name === "fetch_wiki_page") {
         const input = fetchWikiPageSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().fetchWikiPage(input));
+        return jsonToolResult(await contentClient.fetchWikiPage(input));
       }
 
       if (name === "search_wiki") {
         const input = searchWikiSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().searchWiki(input));
+        return jsonToolResult(await contentClient.searchWiki(input));
       }
 
       if (name === "get_wiki_attachments") {
         const input = getWikiAttachmentsSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().getWikiAttachments(input.pageId));
+        return jsonToolResult(await contentClient.getWikiAttachments(input.pageId));
       }
 
       if (name === "wiki_health_check") {
-        return jsonToolResult(wikiHealthPayload());
+        return jsonToolResult(wikiHealthPayload(auth.statusNow()));
       }
 
       if (name === "get_wiki_page_context") {
         const input = getWikiPageContextSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().getWikiPageContext(input));
+        return jsonToolResult(await contentClient.getWikiPageContext(input));
       }
 
       if (name === "get_wiki_comments") {
         const input = getWikiCommentsSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().getWikiComments(input.pageId, input));
+        return jsonToolResult(await contentClient.getWikiComments(input.pageId, input));
       }
 
       if (name === "get_wiki_references") {
         const input = getWikiReferencesSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().getWikiReferences(input.pageId, input));
+        return jsonToolResult(await contentClient.getWikiReferences(input.pageId, input));
       }
 
       if (name === "get_wiki_assets") {
         const input = getWikiAssetsSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().getWikiAssets(input.pageId, input));
+        return jsonToolResult(await contentClient.getWikiAssets(input.pageId, input));
       }
 
       if (name === "download_wiki_asset") {
         const input = downloadWikiAssetSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().downloadWikiAsset(input));
+        return jsonToolResult(await contentClient.downloadWikiAsset(input));
       }
 
       if (name === "get_wiki_requirement_bundle") {
         const input = getWikiRequirementBundleSchema.parse(args ?? {});
-        return jsonToolResult(await contentClient().getWikiRequirementBundle(input));
+        return jsonToolResult(await contentClient.getWikiRequirementBundle(input));
+      }
+
+      if (name === "wiki_auth_login") {
+        authLoginSchema.parse(args ?? {});
+        return jsonToolResult(safeSnapshot(await auth.startLogin()));
+      }
+
+      if (name === "wiki_auth_status") {
+        authStatusSchema.parse(args ?? {});
+        return jsonToolResult(safeSnapshot(await auth.status(undefined, true)));
+      }
+
+      if (name === "wiki_auth_logout") {
+        const input = authLogoutSchema.parse(args ?? {});
+        return jsonToolResult(safeLogoutResult(await auth.logout(input.confirm)));
       }
 
       return jsonToolResult({ error: `未知工具：${name}` }, true);
     } catch (error) {
+      if (AUTH_TOOL_NAMES.has(name)) {
+        return jsonToolResult(
+          error instanceof z.ZodError
+            ? { error: "参数错误" }
+            : { error: "Authentication operation failed." },
+          true
+        );
+      }
       const payload =
         error instanceof z.ZodError
           ? { error: "参数错误", details: error.errors.map((issue) => issue.message) }

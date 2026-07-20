@@ -1,24 +1,28 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
-import { getManagedAuth } from "./auth/index.js";
-import { runCli } from "./cli.js";
-import { createMcpServer } from "./mcpServer.js";
+import { registerAuthShutdown, runCli } from "./cli.js";
+import { createProductionMcpRuntime } from "./mcpServer.js";
+
+const runtime = createProductionMcpRuntime();
 
 async function startServer(): Promise<void> {
-  const server = createMcpServer();
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  await runtime.server.connect(transport);
 }
 
 async function main(): Promise<void> {
+  const unregisterSignals = registerAuthShutdown(runtime.auth);
   const result = await runCli(process.argv.slice(2), {
     startServer,
-    auth: getManagedAuth(),
+    auth: runtime.auth,
     stdout: (value) => { process.stdout.write(value); },
     stderr: (value) => { process.stderr.write(value); },
   });
-  if (result !== undefined) process.exitCode = result;
+  if (result !== undefined) {
+    unregisterSignals();
+    process.exitCode = result;
+  }
 }
 
 main().catch(() => {
