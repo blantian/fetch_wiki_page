@@ -685,9 +685,14 @@ export class ManagedBrowserAuth {
 
   private _getProfileDir(): string {
     if (this._profileDir !== undefined) return this._profileDir;
-    const resolved = this._defaultProfileDir();
-    this._profileDir = resolved;
-    return resolved;
+    try {
+      const resolved = this._defaultProfileDir();
+      this._profileDir = resolved;
+      return resolved;
+    } catch {
+      this._setFailed();
+      throw new Error(MSG_FAILURE);
+    }
   }
 
   private _advanceCredentialEpoch(): number {

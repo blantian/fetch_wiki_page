@@ -166,6 +166,8 @@ function createHarness(options: {
   pollInterval?: number;
   system?: string;
   now?: () => number;
+  profileDir?: string | null;
+  defaultProfileDir?: () => string;
 } = {}): Harness {
   const events = options.events ?? [];
   const sessions = [...(options.sessions ?? [])];
@@ -191,7 +193,10 @@ function createHarness(options: {
       },
     },
     validator: { validate: options.validate ?? (async () => true) },
-    profileDir: "/tmp/managed-auth-test-profile",
+    profileDir: options.profileDir === null
+      ? undefined
+      : options.profileDir ?? "/tmp/managed-auth-test-profile",
+    defaultProfileDir: options.defaultProfileDir,
     profileExists: async () => profilePresent,
     ensureOwnedProfile: async () => { events.push("ensure"); },
     removeOwnedProfile: async () => {
@@ -666,6 +671,54 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
 });
 
 describe("ManagedBrowserAuth state and safety", () => {
+  it("maps a Darwin Profile resolver failure safely during startLogin", async () => {
+    const privateDetail = "HOME=/Users/private-start/Profile";
+    const harness = createHarness({
+      profileDir: null,
+      defaultProfileDir: () => { throw new Error(privateDetail); },
+    });
+
+    const rejection = harness.auth.startLogin();
+    await expect(rejection).rejects.toThrow(/^Authentication command failed\.$/);
+    await expect(rejection).rejects.not.toThrow(/private-start/);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed", message: "Authentication command failed.",
+    });
+    expect(harness.openCalls).toHaveLength(0);
+  });
+
+  it("maps a Darwin Profile resolver failure safely during resolveCookie", async () => {
+    const privateDetail = "HOME=/Users/private-resolve/Profile";
+    const harness = createHarness({
+      profileDir: null,
+      defaultProfileDir: () => { throw new Error(privateDetail); },
+    });
+
+    const rejection = harness.auth.resolveCookie();
+    await expect(rejection).rejects.toThrow(/^Authentication command failed\.$/);
+    await expect(rejection).rejects.not.toThrow(/private-resolve/);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed", message: "Authentication command failed.",
+    });
+    expect(harness.openCalls).toHaveLength(0);
+  });
+
+  it("maps a Darwin Profile resolver failure safely during confirmed logout", async () => {
+    const privateDetail = "HOME=/Users/private-logout/Profile";
+    const harness = createHarness({
+      profileDir: null,
+      defaultProfileDir: () => { throw new Error(privateDetail); },
+    });
+
+    const rejection = harness.auth.logout(true);
+    await expect(rejection).rejects.toThrow(/^Authentication command failed\.$/);
+    await expect(rejection).rejects.not.toThrow(/private-logout/);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed", message: "Authentication command failed.",
+    });
+    expect(harness.removeCalls).toBe(0);
+  });
+
   it("fails safely for an unowned Profile removal", async () => {
     const harness = createHarness({ removeError: new UnsafeProfileError("private path") });
     await expect(harness.auth.logout(true)).rejects.toThrow(/^Authentication command failed\.$/);
