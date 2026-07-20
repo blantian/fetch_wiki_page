@@ -1,6 +1,7 @@
 /**
  * 浏览器适配器：会话协议、后端协议与 Playwright 实现。
  * 使用系统 Chrome（playwright-core），无需额外下载浏览器二进制文件。
+ * 关闭持久化 BrowserContext 即关闭其浏览器进程。
  */
 
 import { AuthDependencyError, AuthProfileLockedError } from "./models.js";
@@ -51,18 +52,12 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
     profileDir: string,
     options: { headless: boolean }
   ): Promise<BrowserSession> {
+    // 工厂/导入失败一律映射为 AuthDependencyError
     let pw: any;
     try {
       pw = await this.factory();
-    } catch (e: any) {
+    } catch (e) {
       if (e instanceof AuthDependencyError) throw e;
-      if (e instanceof AuthProfileLockedError) throw e;
-      const msg: string = e?.message?.toLowerCase() ?? "";
-      if (msg.includes("lock") || msg.includes("profile")) {
-        throw new AuthProfileLockedError(
-          "The managed browser profile is locked by another process."
-        );
-      }
       throw new AuthDependencyError(
         "Install automatic login with: npm install playwright-core"
       );
@@ -76,30 +71,42 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
         headless: options.headless,
       });
     } catch (e: any) {
-      const msg: string = e.message?.toLowerCase() ?? "";
+      const msg: string = e?.message?.toLowerCase() ?? "";
+
+      // 精确 Chome 未找到签名
       if (
-        (msg.includes("executable") || msg.includes("chrome") || msg.includes("browser")) &&
+        msg.includes("executable") &&
         (msg.includes("not found") ||
           msg.includes("doesn't exist") ||
-          msg.includes("not exist") ||
           msg.includes("could not"))
       ) {
         throw new AuthDependencyError(
           "Google Chrome is required for automatic login."
         );
       }
-      if (msg.includes("lock") || msg.includes("profile")) {
+
+      // 精确 Profile 锁定签名
+      if (
+        (msg.includes("profile") &&
+          (msg.includes("in use") || msg.includes("locked"))) ||
+        (msg.includes("lock") &&
+          (msg.includes("profile") || msg.includes("user data"))) ||
+        msg.includes("process singleton")
+      ) {
         throw new AuthProfileLockedError(
           "The managed browser profile is locked by another process."
         );
       }
+
+      // 未知错误——原样抛出
       throw e;
     }
 
     // 可见模式下导航到 Wiki 登录页面
     if (!options.headless) {
       try {
-        const pages = typeof context.pages === "function" ? context.pages() : [];
+        const pages =
+          typeof context.pages === "function" ? context.pages() : [];
         page = pages[0] ?? (await context.newPage());
         await page.goto(WIKI_LOGIN_URL, { waitUntil: "domcontentloaded" });
       } catch (e) {
@@ -111,7 +118,7 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
     }
 
     let closed = false;
-    let driverStopped = false;
+    let closePromise: Promise<void> | null = null;
 
     context.on("close", () => {
       closed = true;
@@ -123,19 +130,17 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
       isClosed: () => closed,
 
       close: async () => {
-        // 幂等——已完全关闭则直接返回
-        if (closed && driverStopped) return;
+        // 共享单一关闭 Promise——并发调用返回同一 Promise
+        if (closePromise) return closePromise;
         closed = true;
-        try {
-          await context.close();
-        } catch {
-          // 上下文可能已被外部关闭
-        }
-        driverStopped = true;
-        // 测试钩子——生产环境 playwright-core 无此方法，安全跳过
-        if (typeof pw._signalDriverStopped === "function") {
-          pw._signalDriverStopped();
-        }
+        closePromise = (async () => {
+          try {
+            await context.close();
+          } catch {
+            // 上下文可能已被外部关闭——playwright-core 安全处理
+          }
+        })();
+        return closePromise;
       },
     };
   }

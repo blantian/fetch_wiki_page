@@ -1,19 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { HttpSessionValidator } from "../../src/auth/validator.js";
 
-/** Creates a Response-like object matching the minimal fetch API surface. */
 function makeResponse(
   body: string,
   status: number,
   headers?: Record<string, string>
 ): Response {
-  return new Response(body, {
-    status,
-    headers: new Headers(headers),
-  });
+  return new Response(body, { status, headers: new Headers(headers) });
 }
 
 describe("HttpSessionValidator", () => {
+  // --- successful auth ---
   it("classifies authenticated sessions from valid JSON identity", async () => {
     const validator = new HttpSessionValidator(async () =>
       makeResponse('{"username":"tester"}', 200)
@@ -21,13 +18,49 @@ describe("HttpSessionValidator", () => {
     expect(await validator.validate("JSESSIONID=secret")).toBe(true);
   });
 
-  it("classifies redirected sessions as unauthenticated", async () => {
+  // --- redirect protection ---
+  it("classifies login-redirected sessions as unauthenticated", async () => {
     const validator = new HttpSessionValidator(async () =>
       makeResponse("", 302, { location: "/login.action" })
     );
     expect(await validator.validate("JSESSIONID=secret")).toBe(false);
   });
 
+  it("rejects cross-origin redirects without a second fetch (no Cookie leak)", async () => {
+    const calls: Array<{ url: string }> = [];
+    const validator = new HttpSessionValidator(async (url) => {
+      calls.push({ url });
+      return makeResponse("", 302, { location: "https://evil.com/steal" });
+    });
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    // Only the initial request — no follow to evil.com with Cookie
+    expect(calls.length).toBe(1);
+  });
+
+  it("follows same-origin redirects", async () => {
+    const calls: string[] = [];
+    const validator = new HttpSessionValidator(async (url) => {
+      calls.push(url);
+      if (calls.length === 1) {
+        return makeResponse("", 302, { location: "/rest/api/user/current?v=2" });
+      }
+      return makeResponse('{"username":"tester"}', 200);
+    });
+    expect(await validator.validate("JSESSIONID=secret")).toBe(true);
+    expect(calls.length).toBe(2);
+  });
+
+  it("rejects redirect to different protocol even if host matches", async () => {
+    const calls: string[] = [];
+    const validator = new HttpSessionValidator(async (url) => {
+      calls.push(url);
+      return makeResponse("", 302, { location: "http://wiki.imgo.tv/rest/api/user/current" });
+    });
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    expect(calls.length).toBe(1); // http !== https
+  });
+
+  // --- HTTP error codes ---
   it("returns false for 401 responses", async () => {
     const validator = new HttpSessionValidator(async () =>
       makeResponse("Unauthorized", 401)
@@ -42,6 +75,7 @@ describe("HttpSessionValidator", () => {
     expect(await validator.validate("JSESSIONID=secret")).toBe(false);
   });
 
+  // --- network errors ---
   it("returns false for network errors", async () => {
     const validator = new HttpSessionValidator(async () => {
       throw new Error("Network error");
@@ -49,43 +83,94 @@ describe("HttpSessionValidator", () => {
     expect(await validator.validate("JSESSIONID=secret")).toBe(false);
   });
 
-  it("returns false for non-JSON identity response bodies", async () => {
-    const validator = new HttpSessionValidator(async () =>
-      makeResponse("not json", 200)
-    );
-    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+  it("never exposes cookie values in error scenarios", async () => {
+    const validator = new HttpSessionValidator(async () => {
+      throw new Error("Connection refused");
+    });
+    const result = await validator.validate("SECRET_COOKIE=abc123");
+    expect(result).toBe(false);
   });
 
-  it("returns false for JSON identity that is not an object", async () => {
+  // --- meaningful identity ---
+  it("returns false for JSON that is not an object", async () => {
     const validator = new HttpSessionValidator(async () =>
       makeResponse('"just a string"', 200)
     );
     expect(await validator.validate("JSESSIONID=secret")).toBe(false);
   });
 
-  it("never exposes cookie values in error scenarios", async () => {
-    // The validator should not throw errors containing the cookie value.
-    // It should return false silently.
-    const validator = new HttpSessionValidator(async () => {
-      throw new Error("Connection refused");
-    });
-    const result = await validator.validate("SECRET_COOKIE=abc123");
-    expect(result).toBe(false);
-    // If it threw, the test would fail — returning false is the contract.
+  it("returns false for non-JSON response bodies", async () => {
+    const validator = new HttpSessionValidator(async () =>
+      makeResponse("not json", 200)
+    );
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
   });
 
-  it("resolves true for 200 with minimal valid JSON object", async () => {
+  it("returns false for {} with no username field", async () => {
     const validator = new HttpSessionValidator(async () =>
       makeResponse("{}", 200)
     );
-    expect(await validator.validate("any=value")).toBe(true);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
   });
 
-  it("treats 302 without login in location as unauthenticated", async () => {
-    // Any redirect response is treated as unauthenticated
+  it("returns false for empty username string", async () => {
     const validator = new HttpSessionValidator(async () =>
-      makeResponse("", 302, { location: "/dashboard" })
+      makeResponse('{"username":""}', 200)
     );
-    expect(await validator.validate("any=value")).toBe(false);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+  });
+
+  it("returns false for anonymous username", async () => {
+    const validator = new HttpSessionValidator(async () =>
+      makeResponse('{"username":"anonymous"}', 200)
+    );
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+  });
+
+  it("returns false for whitespace-only username", async () => {
+    const validator = new HttpSessionValidator(async () =>
+      makeResponse('{"username":"   "}', 200)
+    );
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+  });
+
+  it("returns false for AnOnYmOuS (case-insensitive) username", async () => {
+    const validator = new HttpSessionValidator(async () =>
+      makeResponse('{"username":"AnOnYmOuS"}', 200)
+    );
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+  });
+
+  // --- single deadline ---
+  it("bounded by a single deadline even when body parsing hangs", async () => {
+    const validator = new HttpSessionValidator(async () => {
+      return {
+        status: 200,
+        headers: new Headers(),
+        json: async () => new Promise<never>(() => {}), // hangs forever
+      } as unknown as Response;
+    }, 100); // 100ms timeout
+    const start = Date.now();
+    const result = await validator.validate("any=value");
+    const elapsed = Date.now() - start;
+    expect(result).toBe(false);
+    expect(elapsed).toBeLessThan(500); // well within reason for 100ms timeout
+  });
+
+  it("shares a single AbortController signal across redirect hops", async () => {
+    const signals: AbortSignal[] = [];
+    let callCount = 0;
+    const validator = new HttpSessionValidator(async (url, init) => {
+      callCount++;
+      if (init?.signal) signals.push(init.signal);
+      if (callCount === 1) {
+        return makeResponse("", 302, { location: "/rest/api/user/current?v=2" });
+      }
+      return makeResponse('{"username":"tester"}', 200);
+    });
+    expect(await validator.validate("JSESSIONID=secret")).toBe(true);
+    expect(signals.length).toBe(2);
+    // Both calls must use the same signal object
+    expect(signals[0]).toBe(signals[1]);
   });
 });

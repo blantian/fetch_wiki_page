@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  PlaywrightBrowserBackend,
-  type BrowserSession,
-} from "../../src/auth/browser.js";
+import { PlaywrightBrowserBackend } from "../../src/auth/browser.js";
 import { AuthDependencyError, AuthProfileLockedError } from "../../src/auth/models.js";
 
 /**
@@ -13,9 +10,7 @@ function createFakePlaywright() {
   const state = {
     launchOptions: null as any,
     gotoUrl: "",
-    contextClosed: false,
-    driverStopped: false,
-    cookiesFromClose: 0,
+    contextCloseCount: 0,
   };
 
   const closeHandlers: Array<() => void> = [];
@@ -27,16 +22,11 @@ function createFakePlaywright() {
         return {
           pages: () => [
             {
-              goto: async (url: string) => {
-                state.gotoUrl = url;
-              },
+              goto: async (url: string) => { state.gotoUrl = url; },
               on: () => {},
             },
           ],
-          newPage: async () => ({
-            goto: async () => {},
-            on: () => {},
-          }),
+          newPage: async () => ({ goto: async () => {}, on: () => {} }),
           cookies: async () => [
             { name: "JSESSIONID", value: "fake-session", domain: "wiki.imgo.tv" },
           ],
@@ -44,46 +34,33 @@ function createFakePlaywright() {
             if (event === "close") closeHandlers.push(cb);
           },
           close: async () => {
-            state.contextClosed = true;
+            state.contextCloseCount++;
             for (const h of closeHandlers) h();
           },
         };
       },
     },
-    // Testing hook: the backend calls this after the context is closed
-    // to signal that the driver/playwright lifecycle is done.
-    _signalDriverStopped: () => {
-      state.driverStopped = true;
-    },
   };
 
   return {
     playwright,
-    get launchOptions() {
-      return state.launchOptions;
-    },
-    get gotoUrl() {
-      return state.gotoUrl;
-    },
-    get contextClosed() {
-      return state.contextClosed;
-    },
-    get driverStopped() {
-      return state.driverStopped;
-    },
+    get launchOptions() { return state.launchOptions; },
+    get gotoUrl() { return state.gotoUrl; },
+    get contextCloseCount() { return state.contextCloseCount; },
   };
 }
 
 describe("PlaywrightBrowserBackend", () => {
-  it("navigates visible login sessions to Wiki and closes context plus driver", async () => {
+  // --- lifecycle ---
+  it("navigates visible login sessions to Wiki and closes context", async () => {
     const fake = createFakePlaywright();
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     const session = await backend.open("/tmp/profile", { headless: false });
     expect(fake.launchOptions).toMatchObject({ channel: "chrome", headless: false });
     expect(fake.gotoUrl).toBe("https://wiki.imgo.tv");
     await session.close();
-    expect(fake.contextClosed).toBe(true);
-    expect(fake.driverStopped).toBe(true);
+    expect(fake.contextCloseCount).toBe(1);
+    expect(session.isClosed()).toBe(true);
   });
 
   it("skips navigation for headless sessions", async () => {
@@ -114,27 +91,27 @@ describe("PlaywrightBrowserBackend", () => {
     expect(session.isClosed()).toBe(true);
   });
 
-  it("close is idempotent — calling twice does not throw", async () => {
+  // --- concurrent / idempotent close ---
+  it("invokes context.close exactly once across concurrent close calls", async () => {
+    const fake = createFakePlaywright();
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    const session = await backend.open("/tmp/profile", { headless: true });
+    await Promise.all([session.close(), session.close(), session.close()]);
+    expect(fake.contextCloseCount).toBe(1);
+  });
+
+  it("close after explicit close is safe and does not re-invoke context.close", async () => {
     const fake = createFakePlaywright();
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     const session = await backend.open("/tmp/profile", { headless: true });
     await session.close();
-    await session.close(); // second close must not throw
-    expect(session.isClosed()).toBe(true);
-  });
-
-  it("returns session cookies even after context close", async () => {
-    // Cookies should be accessible after close() for audit purposes.
-    const fake = createFakePlaywright();
-    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
-    const session = await backend.open("/tmp/profile", { headless: false });
+    expect(fake.contextCloseCount).toBe(1);
     await session.close();
-    // After close, the context's cookies() may still work (depends on implementation).
-    // The session should not throw. We just verify it was previously accessible.
-    expect(session.isClosed()).toBe(true);
+    expect(fake.contextCloseCount).toBe(1); // no second invocation
   });
 
-  it("maps missing dependency (import failure) to AuthDependencyError", async () => {
+  // --- error classification (all from launchPersistentContext, not factory) ---
+  it("maps factory import failure to AuthDependencyError", async () => {
     const backend = new PlaywrightBrowserBackend(() => {
       throw new Error("Cannot find module 'playwright-core'");
     });
@@ -143,21 +120,37 @@ describe("PlaywrightBrowserBackend", () => {
     );
   });
 
-  it("maps missing Chrome executable to AuthDependencyError", async () => {
-    const backend = new PlaywrightBrowserBackend(async () => {
-      throw new Error("Executable doesn't exist at .../chrome");
-    });
+  it("maps missing Chrome executable from launchPersistentContext to AuthDependencyError", async () => {
+    const fake = createFakePlaywright();
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw new Error("Executable doesn't exist at /path/to/chrome");
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
       AuthDependencyError
     );
   });
 
-  it("maps profile lock error to AuthProfileLockedError", async () => {
-    const backend = new PlaywrightBrowserBackend(async () => {
-      throw new Error("Profile is locked by another process");
-    });
+  it("maps profile lock from launchPersistentContext to AuthProfileLockedError", async () => {
+    const fake = createFakePlaywright();
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw new Error("Profile is locked by another process — user data dir in use");
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
       AuthProfileLockedError
+    );
+  });
+
+  it("rethrows unknown launchPersistentContext errors", async () => {
+    const fake = createFakePlaywright();
+    const unknownErr = new Error("Something completely unexpected");
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw unknownErr;
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      unknownErr
     );
   });
 });
