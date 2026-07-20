@@ -73,25 +73,30 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
     } catch (e: any) {
       const msg: string = e?.message?.toLowerCase() ?? "";
 
-      // 精确 Chome 未找到签名
+      // 精确 Chrome 未找到签名——可执行文件路径与发行版 channel
       if (
-        msg.includes("executable") &&
-        (msg.includes("not found") ||
-          msg.includes("doesn't exist") ||
-          msg.includes("could not"))
+        (msg.includes("executable") &&
+          (msg.includes("not found") ||
+            msg.includes("doesn't exist") ||
+            msg.includes("could not"))) ||
+        (msg.includes("chromium") &&
+          msg.includes("distribution") &&
+          msg.includes("not found"))
       ) {
         throw new AuthDependencyError(
           "Google Chrome is required for automatic login."
         );
       }
 
-      // 精确 Profile 锁定签名
+      // 精确 Profile 锁定签名——ProcessSingleton / exitCode / 传统 in-use
       if (
+        msg.includes("processsingleton") ||
+        msg.includes("exitcode=") ||
+        msg.includes("exit code") ||
         (msg.includes("profile") &&
           (msg.includes("in use") || msg.includes("locked"))) ||
         (msg.includes("lock") &&
-          (msg.includes("profile") || msg.includes("user data"))) ||
-        msg.includes("process singleton")
+          (msg.includes("profile") || msg.includes("user data")))
       ) {
         throw new AuthProfileLockedError(
           "The managed browser profile is locked by another process."
@@ -130,16 +135,23 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
       isClosed: () => closed,
 
       close: async () => {
-        // 共享单一关闭 Promise——并发调用返回同一 Promise
+        // 已真正关闭——直接返回
+        if (closed) return;
+
+        // 共享进行中的关闭 Promise——并发调用返回同一 Promise
         if (closePromise) return closePromise;
-        closed = true;
+
         closePromise = (async () => {
           try {
             await context.close();
-          } catch {
-            // 上下文可能已被外部关闭——playwright-core 安全处理
+            closed = true;
+          } catch (e) {
+            // 失败时重置——允许后续调用重试
+            closePromise = null;
+            throw e;
           }
         })();
+
         return closePromise;
       },
     };

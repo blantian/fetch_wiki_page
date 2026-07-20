@@ -110,6 +110,36 @@ describe("PlaywrightBrowserBackend", () => {
     expect(fake.contextCloseCount).toBe(1); // no second invocation
   });
 
+  it("on close failure keeps isClosed false, resets, and allows successful retry", async () => {
+    let callCount = 0;
+    const fake = createFakePlaywright();
+    // Override launchPersistentContext to return a context whose close fails once then succeeds
+    fake.playwright.chromium.launchPersistentContext = async (_dir: string, _opts: any) => {
+      return {
+        pages: () => [{ goto: async () => {}, on: () => {} }],
+        newPage: async () => ({ goto: async () => {}, on: () => {} }),
+        cookies: async () => [],
+        on: () => {},
+        close: async () => {
+          callCount++;
+          if (callCount === 1) throw new Error("Close failed");
+          // second call succeeds
+        },
+      };
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    const session = await backend.open("/tmp/profile", { headless: true });
+
+    // First close rejects, state remains open
+    await expect(session.close()).rejects.toThrow("Close failed");
+    expect(session.isClosed()).toBe(false);
+
+    // Second close succeeds
+    await session.close();
+    expect(session.isClosed()).toBe(true);
+    expect(callCount).toBe(2); // context.close invoked twice overall
+  });
+
   // --- error classification (all from launchPersistentContext, not factory) ---
   it("maps factory import failure to AuthDependencyError", async () => {
     const backend = new PlaywrightBrowserBackend(() => {
@@ -120,10 +150,21 @@ describe("PlaywrightBrowserBackend", () => {
     );
   });
 
-  it("maps missing Chrome executable from launchPersistentContext to AuthDependencyError", async () => {
+  it("maps missing Chrome executable to AuthDependencyError", async () => {
     const fake = createFakePlaywright();
     fake.playwright.chromium.launchPersistentContext = async () => {
       throw new Error("Executable doesn't exist at /path/to/chrome");
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      AuthDependencyError
+    );
+  });
+
+  it("maps Chromium distribution channel not found to AuthDependencyError", async () => {
+    const fake = createFakePlaywright();
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw new Error("Chromium distribution 'chrome' is not found at /opt/chrome");
     };
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
@@ -135,6 +176,17 @@ describe("PlaywrightBrowserBackend", () => {
     const fake = createFakePlaywright();
     fake.playwright.chromium.launchPersistentContext = async () => {
       throw new Error("Profile is locked by another process — user data dir in use");
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      AuthProfileLockedError
+    );
+  });
+
+  it("maps ProcessSingleton with exitCode to AuthProfileLockedError", async () => {
+    const fake = createFakePlaywright();
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw new Error("processsingleton: exitCode=21");
     };
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(

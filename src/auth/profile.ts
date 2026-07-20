@@ -65,7 +65,7 @@ function isDefaultChromeProfile(path: string): boolean {
  * 在变更前先 lstat：
  * - 已存在的符号链接 → 拒绝
  * - 已存在但无常规标记文件的目录 → 拒绝（不修改权限、不写入标记）
- * - 已存在且有常规标记文件的目录 → 幂等（跳过所有变更）
+ * - 已存在且有常规标记文件的目录 → 强制绑定 0700 后幂等返回
  * - 路径不存在 → 正常创建
  */
 export async function ensureOwnedProfile(profileDir: string): Promise<void> {
