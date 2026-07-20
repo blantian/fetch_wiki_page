@@ -4,20 +4,20 @@ import { extractWikiEvidence, htmlToMarkdown, htmlToText, referencedPageIds } fr
 import { buildSearchCql, extractPageIdFromUrl, wikiAbsoluteUrl } from "../src/confluence.js";
 
 describe("confluence search CQL", () => {
-  it("searches text by default", () => {
-    expect(buildSearchCql({ keyword: "绘本" })).toBe('text~"绘本"');
+  it("searches text by default with type=page as first clause", () => {
+    expect(buildSearchCql({ keyword: "绘本" })).toBe('type=page AND text~"绘本"');
   });
 
-  it("supports title-only search", () => {
-    expect(buildSearchCql({ keyword: "绘本", titleOnly: true })).toBe('title~"绘本"');
+  it("supports title-only search with type=page as first clause", () => {
+    expect(buildSearchCql({ keyword: "绘本", titleOnly: true })).toBe('type=page AND title~"绘本"');
   });
 
-  it("supports space restriction", () => {
-    expect(buildSearchCql({ keyword: "绘本", space: "ATAP" })).toBe('text~"绘本" AND space="ATAP"');
+  it("supports space restriction with type=page as first clause", () => {
+    expect(buildSearchCql({ keyword: "绘本", space: "ATAP" })).toBe('type=page AND text~"绘本" AND space="ATAP"');
   });
 
-  it("escapes quotes in keyword and space", () => {
-    expect(buildSearchCql({ keyword: 'a"b', space: 'A"T' })).toBe('text~"a\\"b" AND space="A\\"T"');
+  it("escapes quotes in keyword and space with type=page as first clause", () => {
+    expect(buildSearchCql({ keyword: 'a"b', space: 'A"T' })).toBe('type=page AND text~"a\\"b" AND space="A\\"T"');
   });
 });
 

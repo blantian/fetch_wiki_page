@@ -49,7 +49,9 @@ function escapeCqlValue(value: string): string {
 
 export function buildSearchCql(input: SearchWikiInput): string {
   const field = input.titleOnly ? "title" : "text";
-  const parts = [`${field}~"${escapeCqlValue(input.keyword)}"`];
+  // type=page is always the first clause so Confluence excludes attachments (PDF, DOCX, etc.)
+  // from search results; search_wiki must only return pages usable by fetch_wiki_page.
+  const parts = ["type=page", `${field}~"${escapeCqlValue(input.keyword)}"`];
 
   if (input.space?.trim()) {
     parts.push(`space="${escapeCqlValue(input.space.trim())}"`);
