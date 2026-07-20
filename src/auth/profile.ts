@@ -3,7 +3,8 @@
  * 仅支持 macOS——其他平台在 defaultProfileDir 中抛出 UnsupportedPlatformError。
  */
 
-import { chmod, lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { UnsafeProfileError, UnsupportedPlatformError } from "./models.js";
 
@@ -15,19 +16,20 @@ export const PROFILE_MARKER = ".confluence-wiki-mcp-profile";
 
 /**
  * 返回 macOS 专用托管 Profile 目录路径。
- * 非 Darwin 平台抛出 UnsupportedPlatformError，不含本机细节。
+ * 生产环境零参数调用，自动从 node:os 获取 platform 和 homedir；
+ * 测试可注入显式参数。
+ * 非 Darwin 平台抛出 UnsupportedPlatformError。
  */
-export function defaultProfileDir(
-  system: string | undefined,
-  home: string
-): string {
-  if (system !== "Darwin") {
+export function defaultProfileDir(system?: string, home?: string): string {
+  const resolvedSystem = system ?? platform();
+  if (resolvedSystem !== "Darwin") {
     throw new UnsupportedPlatformError(
       "Managed profile is supported on macOS only."
     );
   }
+  const resolvedHome = home ?? homedir();
   return join(
-    home,
+    resolvedHome,
     "Library",
     "Application Support",
     "confluence-wiki-mcp",
@@ -43,14 +45,11 @@ function isDefaultChromeProfile(path: string): boolean {
   const parts = path.replace(/\/+$/, "").split("/");
   const len = parts.length;
   if (len >= 1 && parts[len - 1] === "Default") {
-    // Check for .../Google/Chrome/Default pattern
     for (let i = 0; i < len - 2; i++) {
       if (parts[i] === "Google" && parts[i + 1] === "Chrome" && parts[i + 2] === "Default") {
         return true;
       }
     }
-    // Also catch bare "Default" as a safety net for any Chrome-like path
-    // but only if it looks like a system path (contains Library or Application Support)
     if (path.includes("Chrome") && path.includes("Default")) {
       return true;
     }
@@ -61,7 +60,11 @@ function isDefaultChromeProfile(path: string): boolean {
 /**
  * 创建带包标记的 Profile 目录，设置 POSIX 0700 权限。
  * 拒绝操作 Chrome 默认 Profile 路径。
- * 幂等——已存在的已标记 Profile 不会报错。
+ * 在变更前先 lstat：
+ * - 已存在的符号链接 → 拒绝
+ * - 已存在但无常规标记文件的目录 → 拒绝（不修改权限、不写入标记）
+ * - 已存在且有常规标记文件的目录 → 幂等（跳过所有变更）
+ * - 路径不存在 → 正常创建
  */
 export async function ensureOwnedProfile(profileDir: string): Promise<void> {
   if (isDefaultChromeProfile(profileDir)) {
@@ -70,20 +73,56 @@ export async function ensureOwnedProfile(profileDir: string): Promise<void> {
     );
   }
 
+  // lstat before any mutation — detect symlinks and existing state
+  let existingStat;
+  try {
+    existingStat = await lstat(profileDir);
+  } catch {
+    // 路径不存在——正常进入创建流程
+  }
+
+  if (existingStat) {
+    if (existingStat.isSymbolicLink()) {
+      throw new UnsafeProfileError(
+        `Refusing to use a symlink as profile: ${profileDir}`
+      );
+    }
+    if (existingStat.isDirectory()) {
+      const markerPath = join(profileDir, PROFILE_MARKER);
+      let markerOk = false;
+      try {
+        const ms = await lstat(markerPath);
+        // 标记必须是直接常规文件，不能是符号链接或其他类型
+        markerOk = ms.isFile();
+      } catch {
+        // 标记不存在
+      }
+      if (!markerOk) {
+        throw new UnsafeProfileError(
+          `Directory exists but is not an owned profile: ${profileDir}`
+        );
+      }
+      // 已拥有目录，标记存在——幂等返回，不修改权限
+      return;
+    }
+    // 路径存在但不是目录（如普通文件）——拒绝
+    throw new UnsafeProfileError(
+      `Path exists but is not a directory: ${profileDir}`
+    );
+  }
+
   await mkdir(profileDir, { recursive: true, mode: 0o700 });
 
   // 确保目录权限为 0700——umask 可能影响 mkdir 的 mode
   await chmod(profileDir, 0o700);
 
-  // 写入空标记文件——后续 removeOwnedProfile 以此校验所有权
-  const { writeFile } = await import("node:fs/promises");
   const markerPath = join(profileDir, PROFILE_MARKER);
   await writeFile(markerPath, "", { mode: 0o600 });
 }
 
 /**
- * 仅当包标记直接存在时删除 Profile。
- * 拒绝符号链接——防止通过 symlink 删除非托管目录。
+ * 仅当包标记为直接常规文件时删除 Profile。
+ * 拒绝条件：目录为符号链接、标记不存在、标记为符号链接或非文件类型。
  */
 export async function removeOwnedProfile(profileDir: string): Promise<void> {
   const stat = await lstat(profileDir);
@@ -94,11 +133,19 @@ export async function removeOwnedProfile(profileDir: string): Promise<void> {
   }
 
   const markerPath = join(profileDir, PROFILE_MARKER);
+  let markerStat;
   try {
-    await readFile(markerPath);
+    markerStat = await lstat(markerPath);
   } catch {
     throw new UnsafeProfileError(
       `Profile directory is not owned by this package: ${profileDir}`
+    );
+  }
+
+  // 标记必须为直接常规文件——拒绝符号链接或其他非文件类型
+  if (!markerStat.isFile()) {
+    throw new UnsafeProfileError(
+      `Profile marker is not a regular file: ${profileDir}`
     );
   }
 
@@ -134,12 +181,15 @@ export function filterWikiCookies(
 
 /**
  * 将已过滤的 Cookie 列表格式化为标准 Cookie 请求头。
- * 按名称字典序排列后拼接为 "name=value; name=value" 格式。
+ * 按名称稳定代码点序排列后拼接为 "name=value; name=value" 格式。
+ * 使用 `<` / `>` 比较而非 localeCompare，保证跨区域确定性。
  */
 export function formatCookieHeader(
   cookies: Array<{ name: string; value: string }>
 ): string {
   if (cookies.length === 0) return "";
-  const sorted = [...cookies].sort((a, b) => a.name.localeCompare(b.name));
+  const sorted = [...cookies].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  );
   return sorted.map((c) => `${c.name}=${c.value}`).join("; ");
 }

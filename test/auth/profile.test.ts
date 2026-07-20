@@ -1,7 +1,7 @@
-import { mkdtemp, lstat, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, lstat, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PROFILE_MARKER,
   defaultProfileDir,
@@ -15,6 +15,17 @@ import {
   UnsupportedPlatformError
 } from "../../src/auth/models.js";
 
+// Mock node:os for zero-arg defaultProfileDir test.
+// All other exports (tmpdir, etc.) pass through to the real implementation.
+vi.mock("node:os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:os")>();
+  return {
+    ...actual,
+    platform: () => "Darwin",
+    homedir: () => "/Users/testuser",
+  };
+});
+
 describe("defaultProfileDir", () => {
   it("uses the dedicated macOS Application Support profile", () => {
     expect(defaultProfileDir("Darwin", "/Users/tester")).toBe(
@@ -25,6 +36,13 @@ describe("defaultProfileDir", () => {
   it("rejects non-Darwin platforms", () => {
     expect(() => defaultProfileDir("Linux", "/home/tester")).toThrow(/macOS only/);
     expect(() => defaultProfileDir("Windows", "C:\\Users\\tester")).toThrow(UnsupportedPlatformError);
+  });
+
+  it("falls back to node:os platform() and homedir() when called with no arguments", () => {
+    // vi.mock is hoisted — platform() returns "Darwin", homedir() returns "/Users/testuser"
+    expect(defaultProfileDir()).toBe(
+      "/Users/testuser/Library/Application Support/confluence-wiki-mcp/browser-profile"
+    );
   });
 });
 
@@ -57,10 +75,41 @@ describe("ensureOwnedProfile", () => {
       await removeOwnedProfile(profile).catch(() => {});
     }
   });
+
+  it("refuses an existing symlink (lstat before mutation)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wiki-auth-"));
+    const real = join(root, "real-dir");
+    const link = join(root, "profile-link");
+    await mkdir(real);
+    await symlink(real, link);
+    try {
+      await expect(ensureOwnedProfile(link)).rejects.toThrow(UnsafeProfileError);
+    } finally {
+      await rm(link, { force: true });
+      await rm(real, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an existing unmarked directory without mutating it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wiki-auth-"));
+    const existing = join(root, "foreign-dir");
+    // Create a plain directory with default permissions (not 0700)
+    await mkdir(existing, { mode: 0o755 });
+    const modeBefore = (await lstat(existing)).mode & 0o777;
+
+    await expect(ensureOwnedProfile(existing)).rejects.toThrow(UnsafeProfileError);
+
+    // Directory must not be mutated: permissions unchanged, no marker written
+    const modeAfter = (await lstat(existing)).mode & 0o777;
+    expect(modeAfter).toBe(modeBefore);
+    await expect(readFile(join(existing, PROFILE_MARKER), "utf8")).rejects.toThrow();
+    // Clean up
+    await rm(existing, { recursive: true, force: true });
+  });
 });
 
 describe("removeOwnedProfile", () => {
-  it("removes only marked profiles and refuses unmarked directories", async () => {
+  it("removes only marked profiles", async () => {
     const root = await mkdtemp(join(tmpdir(), "wiki-auth-"));
     const profile = join(root, "profile");
     await ensureOwnedProfile(profile);
@@ -73,14 +122,13 @@ describe("removeOwnedProfile", () => {
     const plain = join(root, "plain");
     await ensureOwnedProfile(plain);
     // Tamper: remove the marker so it's no longer owned
-    const { rm } = await import("node:fs/promises");
     await rm(join(plain, PROFILE_MARKER));
     await expect(removeOwnedProfile(plain)).rejects.toThrow(UnsafeProfileError);
     // Clean up the unmarked dir ourselves
     await rm(plain, { recursive: true, force: true });
   });
 
-  it("refuses to follow a symlink on removal", async () => {
+  it("refuses to follow a directory symlink on removal", async () => {
     const root = await mkdtemp(join(tmpdir(), "wiki-auth-"));
     const realProfile = join(root, "real");
     const linkPath = join(root, "link");
@@ -89,9 +137,22 @@ describe("removeOwnedProfile", () => {
     try {
       await expect(removeOwnedProfile(linkPath)).rejects.toThrow(UnsafeProfileError);
     } finally {
-      const { rm } = await import("node:fs/promises");
       await rm(linkPath, { force: true });
       await removeOwnedProfile(realProfile).catch(() => {});
+    }
+  });
+
+  it("refuses when the marker is a symlink instead of a regular file", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wiki-auth-"));
+    const profile = join(root, "profile");
+    await ensureOwnedProfile(profile);
+    // Replace the real marker with a symlink
+    await rm(join(profile, PROFILE_MARKER));
+    await symlink("/nonexistent-target", join(profile, PROFILE_MARKER));
+    try {
+      await expect(removeOwnedProfile(profile)).rejects.toThrow(UnsafeProfileError);
+    } finally {
+      await rm(profile, { recursive: true, force: true });
     }
   });
 });
@@ -133,5 +194,14 @@ describe("formatCookieHeader", () => {
 
   it("returns an empty string for an empty cookie list", () => {
     expect(formatCookieHeader([])).toBe("");
+  });
+
+  it("uses stable code-point ordering, not localeCompare", () => {
+    // Code point: 'Z' (90) < 'a' (97), so 'Z=z' comes before 'a=a'.
+    // localeCompare may differ by locale — code-point ordering is deterministic.
+    expect(formatCookieHeader([
+      { name: "a", value: "a" },
+      { name: "Z", value: "z" }
+    ])).toBe("Z=z; a=a");
   });
 });
