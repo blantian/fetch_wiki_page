@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -89,6 +90,22 @@ function jsonPayload(result: Awaited<ReturnType<Client["callTool"]>>): Record<st
   if (!block || block.type !== "text") throw new Error("Expected a text tool result");
   return JSON.parse(block.text) as Record<string, unknown>;
 }
+
+describe("MCP handshake", () => {
+  it("reports the release version from package.json during initialize", async () => {
+    const mcp = await connectedMcp();
+    try {
+      const pkg = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
+      const serverInfo = mcp.client.getServerVersion();
+
+      expect(serverInfo).toBeDefined();
+      expect(serverInfo!.name).toBe("confluence-wiki-mcp-server");
+      expect(serverInfo!.version).toBe(pkg.version);
+    } finally {
+      await mcp.close();
+    }
+  });
+});
 
 describe("MCP managed authentication tools", () => {
   it("lists the three exact authentication schemas", async () => {
