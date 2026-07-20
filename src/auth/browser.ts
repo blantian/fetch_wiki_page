@@ -88,11 +88,11 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
         );
       }
 
-      // 精确 Profile 锁定签名——ProcessSingleton / exitCode / 传统 in-use
+      // 精确 Profile 锁定签名——ProcessSingleton / exitCode=21 / 传统 in-use
       if (
         msg.includes("processsingleton") ||
-        msg.includes("exitcode=") ||
-        msg.includes("exit code") ||
+        msg.includes("exitcode=21") ||
+        msg.includes("exit code 21") ||
         (msg.includes("profile") &&
           (msg.includes("in use") || msg.includes("locked"))) ||
         (msg.includes("lock") &&
@@ -134,12 +134,13 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
 
       isClosed: () => closed,
 
-      close: async () => {
-        // 已真正关闭——直接返回
-        if (closed) return;
-
-        // 共享进行中的关闭 Promise——并发调用返回同一 Promise
+      close: (): Promise<void> => {
+        // 先检查进行中的关闭 Promise——即使 close 事件已将 closed 置为 true，
+        // 底层关闭可能尚未完成，并发调用者必须等待同一 Promise
         if (closePromise) return closePromise;
+
+        // 已真正关闭（无进行中的 Promise）——直接返回
+        if (closed) return Promise.resolve();
 
         closePromise = (async () => {
           try {

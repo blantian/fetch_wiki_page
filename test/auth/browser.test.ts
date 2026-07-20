@@ -2,10 +2,6 @@ import { describe, expect, it } from "vitest";
 import { PlaywrightBrowserBackend } from "../../src/auth/browser.js";
 import { AuthDependencyError, AuthProfileLockedError } from "../../src/auth/models.js";
 
-/**
- * Creates a fake playwright-core module for testing.
- * No real Chrome process or network access — everything is in-memory.
- */
 function createFakePlaywright() {
   const state = {
     launchOptions: null as any,
@@ -107,14 +103,13 @@ describe("PlaywrightBrowserBackend", () => {
     await session.close();
     expect(fake.contextCloseCount).toBe(1);
     await session.close();
-    expect(fake.contextCloseCount).toBe(1); // no second invocation
+    expect(fake.contextCloseCount).toBe(1);
   });
 
   it("on close failure keeps isClosed false, resets, and allows successful retry", async () => {
     let callCount = 0;
     const fake = createFakePlaywright();
-    // Override launchPersistentContext to return a context whose close fails once then succeeds
-    fake.playwright.chromium.launchPersistentContext = async (_dir: string, _opts: any) => {
+    fake.playwright.chromium.launchPersistentContext = async () => {
       return {
         pages: () => [{ goto: async () => {}, on: () => {} }],
         newPage: async () => ({ goto: async () => {}, on: () => {} }),
@@ -123,21 +118,61 @@ describe("PlaywrightBrowserBackend", () => {
         close: async () => {
           callCount++;
           if (callCount === 1) throw new Error("Close failed");
-          // second call succeeds
+        },
+      };
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    const session = await backend.open("/tmp/profile", { headless: true });
+    await expect(session.close()).rejects.toThrow("Close failed");
+    expect(session.isClosed()).toBe(false);
+    await session.close();
+    expect(session.isClosed()).toBe(true);
+    expect(callCount).toBe(2);
+  });
+
+  it("during gated close, concurrent caller awaits same promise despite close event", async () => {
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((r) => { resolveGate = r; });
+    let closeCount = 0;
+    const handlers: Array<() => void> = [];
+
+    const fake = createFakePlaywright();
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      return {
+        pages: () => [{ goto: async () => {}, on: () => {} }],
+        newPage: async () => ({}),
+        cookies: async () => [],
+        on: (event: string, cb: () => void) => {
+          if (event === "close") handlers.push(cb);
+        },
+        close: async () => {
+          closeCount++;
+          // Fire close event while underlying close still in-flight
+          for (const h of handlers) h();
+          // Block until gate released
+          await gate;
         },
       };
     };
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     const session = await backend.open("/tmp/profile", { headless: true });
 
-    // First close rejects, state remains open
-    await expect(session.close()).rejects.toThrow("Close failed");
-    expect(session.isClosed()).toBe(false);
+    // Start close — blocks on gate
+    const p1 = session.close();
 
-    // Second close succeeds
-    await session.close();
+    // Yield so close event fires and close blocks on gate
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Second close must not return early — must be the same in-flight promise
+    const p2 = session.close();
+    expect(p2).toBe(p1); // strict identity: same shared close Promise
+
+    // Release gate
+    resolveGate();
+    await Promise.all([p1, p2]);
+
+    expect(closeCount).toBe(1);
     expect(session.isClosed()).toBe(true);
-    expect(callCount).toBe(2); // context.close invoked twice overall
   });
 
   // --- error classification (all from launchPersistentContext, not factory) ---
@@ -183,14 +218,49 @@ describe("PlaywrightBrowserBackend", () => {
     );
   });
 
-  it("maps ProcessSingleton with exitCode to AuthProfileLockedError", async () => {
+  it("maps ProcessSingleton alone to AuthProfileLockedError", async () => {
     const fake = createFakePlaywright();
     fake.playwright.chromium.launchPersistentContext = async () => {
-      throw new Error("processsingleton: exitCode=21");
+      throw new Error("processsingleton: something else");
     };
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
       AuthProfileLockedError
+    );
+  });
+
+  it("maps exitCode=21 alone to AuthProfileLockedError", async () => {
+    const fake = createFakePlaywright();
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw new Error("Browser closed unexpectedly: exitCode=21");
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      AuthProfileLockedError
+    );
+  });
+
+  it("rethrows exitCode=1 as unknown", async () => {
+    const fake = createFakePlaywright();
+    const origErr = new Error("exitCode=1");
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw origErr;
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      origErr
+    );
+  });
+
+  it("rethrows exit code 1 as unknown", async () => {
+    const fake = createFakePlaywright();
+    const origErr = new Error("Browser exit code 1");
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw origErr;
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      origErr
     );
   });
 
