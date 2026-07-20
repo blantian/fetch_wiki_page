@@ -239,7 +239,7 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
   const server = new Server(
     {
       name: "confluence-wiki-mcp-server",
-      version: "0.2.0"
+      version: "0.1.0"
     },
     {
       capabilities: {

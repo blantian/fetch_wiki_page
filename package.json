@@ -1,6 +1,6 @@
 {
   "name": "confluence-wiki-mcp-server",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "description": "MCP stdio server for fetching Confluence Wiki pages with managed browser authentication.",
   "type": "module",
   "main": "dist/index.js",
