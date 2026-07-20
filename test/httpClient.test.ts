@@ -27,6 +27,25 @@ function responseFetch(status = 200, body = "ok") {
 }
 
 describe("WikiHttpClient", () => {
+  it.each([
+    "https://attacker.example/steal?url=secret",
+    "http://wiki.imgo.tv/pages/1",
+    "https://wiki.imgo.tv:8443/pages/1",
+    "https://wiki.imgo.tv.attacker.example/pages/1",
+  ])("rejects non-exact Wiki origin %s before resolving credentials or fetching", async (url) => {
+    const auth = fakeResolver();
+    const request = responseFetch(200);
+    const client = new WikiHttpClient(auth, { fetch: request });
+
+    const error = await client.getText(url).catch((cause) => cause);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("Wiki request rejected");
+    expect((error as Error).message).not.toContain(url);
+    expect(auth.resolveCookie).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("resolves managed authentication for each request and sends its Cookie header", async () => {
     const auth = fakeResolver();
     const request = responseFetch(200, JSON.stringify({ ok: true }));
@@ -42,9 +61,86 @@ describe("WikiHttpClient", () => {
     });
   });
 
+  it("follows a same-origin redirect manually with one credential resolution and one deadline", async () => {
+    const auth = fakeResolver();
+    const request = vi.fn<typeof undiciFetch>(async (url) => {
+      if (String(url).endsWith("/start")) {
+        return new Response("redirect", {
+          status: 302,
+          headers: { Location: "/rest/api/content/1" },
+        });
+      }
+      return new Response("done", { status: 200 });
+    });
+    const client = new WikiHttpClient(auth, { fetch: request });
+
+    await expect(client.getText("https://wiki.imgo.tv/start")).resolves.toBe("done");
+
+    expect(auth.resolveCookie).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]?.[1]?.redirect).toBe("manual");
+    expect(request.mock.calls[1]?.[1]?.redirect).toBe("manual");
+    expect(request.mock.calls[1]?.[0]).toBe("https://wiki.imgo.tv/rest/api/content/1");
+    expect(request.mock.calls[0]?.[1]?.headers).toMatchObject({ Cookie: "JSESSIONID=secret" });
+    expect(request.mock.calls[1]?.[1]?.headers).toMatchObject({ Cookie: "JSESSIONID=secret" });
+    expect(request.mock.calls[1]?.[1]?.signal).toBe(request.mock.calls[0]?.[1]?.signal);
+  });
+
+  it("rejects a cross-origin redirect before a second fetch without exposing its target", async () => {
+    const auth = fakeResolver();
+    const request = vi.fn<typeof undiciFetch>(async () => new Response("redirect", {
+      status: 302,
+      headers: { Location: "https://attacker.example/steal?secret=1" },
+    }));
+    const client = new WikiHttpClient(auth, { fetch: request });
+
+    const error = await client.getText("https://wiki.imgo.tv/start").catch((cause) => cause);
+
+    expect((error as Error).message).toBe("Wiki request rejected");
+    expect((error as Error).message).not.toContain("attacker.example");
+    expect(auth.resolveCookie).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.calls[0]?.[1]?.redirect).toBe("manual");
+    expect(request.mock.calls[0]?.[1]?.headers).toMatchObject({ Cookie: "JSESSIONID=secret" });
+  });
+
+  it("stops after five same-origin redirect hops", async () => {
+    const auth = fakeResolver();
+    const request = vi.fn<typeof undiciFetch>(async () => new Response("redirect", {
+      status: 302,
+      headers: { Location: "/loop" },
+    }));
+    const client = new WikiHttpClient(auth, { fetch: request });
+
+    await expect(client.getText("https://wiki.imgo.tv/start")).rejects.toThrow(
+      "Wiki redirect failed",
+    );
+
+    expect(auth.resolveCookie).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledTimes(6);
+  });
+
+  it.each([undefined, "http://["])("rejects a redirect with an unusable Location: %s", async (location) => {
+    const auth = fakeResolver();
+    const request = vi.fn<typeof undiciFetch>(async () => new Response("redirect", {
+      status: 302,
+      ...(location === undefined ? {} : { headers: { Location: location } }),
+    }));
+    const client = new WikiHttpClient(auth, { fetch: request });
+
+    await expect(client.getText("https://wiki.imgo.tv/start")).rejects.toThrow(
+      "Wiki redirect failed",
+    );
+
+    expect(auth.resolveCookie).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledOnce();
+  });
+
   it.each([401, 403])("invalidates managed auth once after HTTP %s without retrying", async (status) => {
     const auth = fakeResolver();
-    const request = responseFetch(status, "secret-response-body");
+    const response = new Response("secret-response-body", { status });
+    const cancel = vi.spyOn(response.body!, "cancel");
+    const request = vi.fn<typeof undiciFetch>(async () => response);
     const client = new WikiHttpClient(auth, { fetch: request });
 
     await expect(client.getText("https://wiki.imgo.tv/pages/1")).rejects.toMatchObject({ status });
@@ -52,6 +148,28 @@ describe("WikiHttpClient", () => {
     expect(auth.invalidate).toHaveBeenCalledOnce();
     expect(auth.resolveCookie).toHaveBeenCalledOnce();
     expect(request).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it.each([401, 403])("preserves HTTP %s authentication failure when body release fails", async (status) => {
+    const auth = fakeResolver();
+    const response = new Response("secret-response-body", { status });
+    const cancel = vi.spyOn(response.body!, "cancel").mockRejectedValueOnce(
+      new Error("secret-cleanup-error"),
+    );
+    const client = new WikiHttpClient(auth, {
+      fetch: vi.fn<typeof undiciFetch>(async () => response),
+    });
+
+    const error = await client.getText("https://wiki.imgo.tv/pages/1").catch((cause) => cause);
+
+    expect(error).toMatchObject({
+      status,
+      message: "认证失效，请运行 confluence-wiki-mcp auth login",
+    });
+    expect((error as Error).message).not.toContain("secret-cleanup-error");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(auth.invalidate).toHaveBeenCalledOnce();
   });
 
   it("does not invalidate managed auth after a non-authentication HTTP error", async () => {
@@ -62,6 +180,17 @@ describe("WikiHttpClient", () => {
 
     await expect(client.getText("https://wiki.imgo.tv/pages/1")).rejects.toBeInstanceOf(WikiHttpError);
     expect(auth.invalidate).not.toHaveBeenCalled();
+  });
+
+  it("retains at most 300 bytes from a non-authentication HTTP error body", async () => {
+    const client = new WikiHttpClient(fakeResolver(), {
+      fetch: responseFetch(500, "x".repeat(1000)),
+    });
+
+    const error = await client.getText("https://wiki.imgo.tv/pages/1").catch((cause) => cause);
+
+    expect(error).toBeInstanceOf(WikiHttpError);
+    expect((error as WikiHttpError).body).toBe("x".repeat(300));
   });
 
   it("uses the injected fetch implementation", async () => {
