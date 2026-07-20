@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -21,6 +21,62 @@ const pins = {
   upload: "actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4",
   download: "actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0",
 } as const;
+
+// Exact full-script contracts — extracted from the canonical workflow YAML.
+// Normalized with .trimEnd() so comparisons tolerate YAML block-scalar trailing-newline variance.
+const EXPECTED_BUILD_VERIFY_RUN = `fail() {
+  printf '%s\\n' 'Release artifact verification failed.' >&2
+  exit 1
+}
+PACKAGE_TARBALLS=(release-artifact/*.tgz)
+test "\${#PACKAGE_TARBALLS[@]}" -eq 1 || fail
+PACKAGE_TARBALL="\${PACKAGE_TARBALLS[0]}"
+test -f "\$PACKAGE_TARBALL" || fail
+export PACKAGE_TARBALL
+node scripts/verify-release-artifact.mjs
+`.trimEnd();
+
+const EXPECTED_PUBLISH_RUN = `fail() {
+  printf '%s\\n' 'Release artifact verification failed.' >&2
+  exit 1
+}
+PACKAGE_TARBALLS=(release-artifact/*.tgz)
+test "\${#PACKAGE_TARBALLS[@]}" -eq 1 || fail
+PACKAGE_TARBALL="\${PACKAGE_TARBALLS[0]}"
+test -f "\$PACKAGE_TARBALL" || fail
+ARTIFACT_METADATA_DIR="\$(mktemp -d)" || fail
+tar -xOf "\$PACKAGE_TARBALL" package/package.json \\
+  > "\$ARTIFACT_METADATA_DIR/package.json" 2>/dev/null || fail
+tar -xOf "\$PACKAGE_TARBALL" package/server.json \\
+  > "\$ARTIFACT_METADATA_DIR/server.json" 2>/dev/null || fail
+export ARTIFACT_PACKAGE_JSON="\$ARTIFACT_METADATA_DIR/package.json"
+export ARTIFACT_SERVER_JSON="\$ARTIFACT_METADATA_DIR/server.json"
+node --input-type=module <<'NODE'
+import { readFileSync } from "node:fs";
+
+try {
+  const pkg = JSON.parse(readFileSync(process.env.ARTIFACT_PACKAGE_JSON, "utf8"));
+  const server = JSON.parse(readFileSync(process.env.ARTIFACT_SERVER_JSON, "utf8"));
+  const valid =
+    pkg.name === "confluence-wiki-mcp-server" &&
+    typeof pkg.version === "string" &&
+    process.env.RELEASE_TAG === \`v\${pkg.version}\` &&
+    server.name === "io.github.buluesky/confluence-wiki-mcp" &&
+    server.version === pkg.version &&
+    Array.isArray(server.packages) &&
+    server.packages.length === 1 &&
+    server.packages[0].identifier === pkg.name &&
+    server.packages[0].registryType === "npm" &&
+    server.packages[0].version === pkg.version &&
+    server.packages[0].transport.type === "stdio";
+  if (!valid) throw new Error();
+} catch {
+  console.error("Release artifact verification failed.");
+  process.exit(1);
+}
+NODE
+npm publish "\$PACKAGE_TARBALL" --provenance --access public
+`.trimEnd();
 
 const ROOT_KEYS = ["concurrency", "jobs", "name", "on", "permissions"];
 
@@ -51,82 +107,16 @@ function requireKeys(value: JsonObject, expected: string[], label: string): void
 }
 
 /**
- * Structurally validate the publish-job inline verification+publish script.
- *
- * Guards against:
- *  - verification code hidden in comments or disabled heredocs
- *  - multiple npm publish commands
- *  - npm publish running before verification completes
+ * Validate that the publish-job inline verification+publish script matches
+ * the exact full-script contract.  Only YAML trailing-newline variance is
+ * tolerated; any prefix/suffix/extra-command/comment change is rejected.
  */
 function validatePublishRun(run: unknown): void {
   requireContract(typeof run === "string", "publish run must be a string");
-  const lines = run.split("\n");
-
-  // ---- 1. NODE heredoc terminator must exist ----
-  const nodeIdx = lines.findIndex((l) => l.trim() === "NODE");
-  requireContract(nodeIdx !== -1, "publish script must contain NODE heredoc terminator");
-
-  // ---- 2. npm publish must appear exactly once in the entire script ----
-  const publishCount = lines.filter((l) => l.includes("npm publish")).length;
-  requireContract(publishCount === 1, "exactly one npm publish command");
-
-  // ---- 3. After NODE, only npm publish is allowed ----
-  const afterNode = lines.slice(nodeIdx + 1);
-  const afterNonEmpty = afterNode.filter((l) => l.trim() !== "");
   requireContract(
-    afterNonEmpty.length === 1,
-    "only npm publish allowed after verification heredoc",
+    String(run).trimEnd() === EXPECTED_PUBLISH_RUN,
+    "publish verification script must match the exact full-script contract",
   );
-  requireContract(
-    afterNonEmpty[0].trim() ===
-      'npm publish "$PACKAGE_TARBALL" --provenance --access public',
-    "npm publish must be the exact last command",
-  );
-
-  // ---- 4. Required verification commands must appear on non-comment lines ----
-  const requiredCommands = [
-    'tar -xOf "$PACKAGE_TARBALL" package/package.json',
-    'tar -xOf "$PACKAGE_TARBALL" package/server.json',
-  ];
-  for (const cmd of requiredCommands) {
-    const found = lines.some(
-      (l) => l.includes(cmd) && !l.trim().startsWith("#"),
-    );
-    requireContract(found, `publish script must execute: ${cmd}`);
-  }
-
-  // ---- 5. The node heredoc invocation must exist ----
-  requireContract(
-    lines.some((l) => l.trim().startsWith("node --input-type=module <<'NODE'") && !l.trim().startsWith("#")),
-    "publish script must invoke node verification heredoc",
-  );
-
-  // ---- 6. Core validation assertions must appear inside the node heredoc ----
-  // These are between <<'NODE' and the NODE terminator line.
-  const nodeStartIdx = lines.findIndex(
-    (l) => l.trim().startsWith("node --input-type=module <<'NODE'") && !l.trim().startsWith("#"),
-  );
-  const heredocBody = lines.slice(nodeStartIdx + 1, nodeIdx);
-  const heredocText = heredocBody.join("\n");
-
-  const requiredAssertions = [
-    'pkg.name === "confluence-wiki-mcp-server"',
-    "process.env.RELEASE_TAG === `v${pkg.version}`",
-    'server.name === "io.github.buluesky/confluence-wiki-mcp"',
-    "server.version === pkg.version",
-    "server.packages.length === 1",
-    'server.packages[0].identifier === pkg.name',
-    'server.packages[0].registryType === "npm"',
-    "server.packages[0].version === pkg.version",
-    'server.packages[0].transport.type === "stdio"',
-    '"Release artifact verification failed."',
-  ];
-  for (const assertion of requiredAssertions) {
-    requireContract(
-      heredocText.includes(assertion),
-      `publish verification must assert: ${assertion}`,
-    );
-  }
 }
 
 // ---- main validator ----
@@ -237,7 +227,7 @@ export function validateReleaseWorkflow(doc: WorkflowDocument): void {
     "pack step must create and pack exactly one artifact",
   );
 
-  // build step 7 — verify packed artifact (uses extracted script)
+  // build step 7 — verify packed artifact (exact full-script contract)
   requireContract(
     buildSteps[7].name === "Verify packed release artifact",
     "packed verification name",
@@ -247,16 +237,8 @@ export function validateReleaseWorkflow(doc: WorkflowDocument): void {
   }, "packed verification environment");
   requireContract(
     typeof buildSteps[7].run === "string" &&
-      !buildSteps[7].run.includes("npm publish"),
-    "build verification must not publish",
-  );
-  const buildVerLines = String(buildSteps[7].run).split("\n");
-  const hasActiveInvocation = buildVerLines.some(
-    (l) => !l.trim().startsWith("#") && l.trim() === "node scripts/verify-release-artifact.mjs",
-  );
-  requireContract(
-    hasActiveInvocation,
-    "build verification must invoke verify-release-artifact script on a non-comment line",
+      String(buildSteps[7].run).trimEnd() === EXPECTED_BUILD_VERIFY_RUN,
+    "build verification script must match the exact full-script contract",
   );
 
   // build step 8 — upload
@@ -641,6 +623,28 @@ describe("trusted npm release workflow contract", () => {
           "echo skip\n# node scripts/verify-release-artifact.mjs";
       },
     ],
+    [
+      "publish heredoc with || true swallowing verification failure",
+      (root: JsonObject) => {
+        const publish = asObject(asObject(root.jobs, "jobs").publish, "publish");
+        const step = asObject(asArray(publish.steps, "steps")[2], "publish step");
+        step.run = String(step.run).replace(
+          "node --input-type=module <<'NODE'",
+          "node --input-type=module <<'NODE' || true",
+        );
+      },
+    ],
+    [
+      "build verification with set +e and trailing true bypass",
+      (root: JsonObject) => {
+        const build = asObject(asObject(root.jobs, "jobs").build, "build");
+        const step = asObject(asArray(build.steps, "steps")[7], "verification step");
+        step.run = String(step.run).replace(
+          "node scripts/verify-release-artifact.mjs",
+          "set +e\nnode scripts/verify-release-artifact.mjs\ntrue",
+        );
+      },
+    ],
   ] as const)("rejects %s", (_name, mutate) => {
     expect(() => validateReleaseWorkflow(mutatedDocument(mutate))).toThrow(
       /release workflow contract/,
@@ -701,6 +705,47 @@ describe("verify-release-source CLI entrypoint", () => {
       // Must not leak internal details (version, tag value)
       expect(String(err.stderr)).not.toContain("v9.9.9");
       expect(String(err.stderr)).not.toContain("0.2.0");
+    }
+  });
+
+  test("exits 1 with safe message when required JSON files are missing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "release-source-test-"));
+    try {
+      execFileSync("node", [script], {
+        cwd: dir,
+        env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(1);
+      const stderr = String(err.stderr).trim();
+      expect(stderr).toBe("Release artifact verification failed.");
+    }
+  });
+
+  test("exits 1 with safe message for malformed JSON (no stack/paths leaked)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "release-source-test-"));
+    writeFileSync(join(dir, "package.json"), "{invalid");
+    writeFileSync(join(dir, "package-lock.json"), "{}");
+    writeFileSync(join(dir, "server.json"), "{}");
+    try {
+      execFileSync("node", [script], {
+        cwd: dir,
+        env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(1);
+      const stderr = String(err.stderr).trim();
+      expect(stderr).toBe("Release artifact verification failed.");
+      // Must not leak absolute paths, cwd, or JSON parse details
+      expect(stderr).not.toContain("/");
+      expect(stderr).not.toContain("JSON");
+      expect(stderr).not.toContain("Unexpected");
     }
   });
 });

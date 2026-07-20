@@ -80,12 +80,17 @@ if (process.argv[1] === __filename) {
     process.exit(2);
   }
 
-  const pkg = readJson("package.json");
-  const lock = readJson("package-lock.json");
-  const server = readJson("server.json");
+  try {
+    const pkg = readJson("package.json");
+    const lock = readJson("package-lock.json");
+    const server = readJson("server.json");
 
-  const { valid } = validateSourceIdentity(pkg, lock, server, releaseTag);
-  if (!valid) {
+    const { valid } = validateSourceIdentity(pkg, lock, server, releaseTag);
+    if (!valid) {
+      console.error("Release artifact verification failed.");
+      process.exit(1);
+    }
+  } catch {
     console.error("Release artifact verification failed.");
     process.exit(1);
   }
