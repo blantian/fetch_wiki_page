@@ -3,6 +3,7 @@
 export {
   AuthDependencyError,
   AuthProfileLockedError,
+  AuthRequiredError,
   UnsafeProfileError,
   UnsupportedPlatformError,
   type AuthResolver,
@@ -19,3 +20,5 @@ export {
   formatCookieHeader,
   removeOwnedProfile,
 } from "./profile.js";
+
+export { ManagedBrowserAuth, getManagedAuth } from "./manager.js";

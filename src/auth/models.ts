@@ -76,3 +76,11 @@ export class AuthProfileLockedError extends Error {
     this.name = "AuthProfileLockedError";
   }
 }
+
+/** 认证缺失或无效时抛出的错误，含安全登录指引，不暴露凭据路径。 */
+export class AuthRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthRequiredError";
+  }
+}
