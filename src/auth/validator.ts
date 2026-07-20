@@ -28,7 +28,10 @@ async function safeCancel(response: Response, signal?: AbortSignal): Promise<voi
   try {
     const cancelPromise = response.body?.cancel();
     if (!cancelPromise) return;
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      cancelPromise.catch(() => {});
+      return;
+    }
 
     await new Promise<void>((resolve) => {
       let settled = false;

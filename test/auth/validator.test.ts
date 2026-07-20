@@ -460,4 +460,53 @@ describe("HttpSessionValidator", () => {
     expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
     removeSpy.mockRestore();
   });
+
+  // --- unhandled rejection safety ---
+
+  it("does not trigger unhandled rejection when body.cancel rejects and signal is already aborted", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.prependListener("unhandledRejection", onUnhandledRejection);
+
+    try {
+      const external = new AbortController();
+      external.abort(); // signal is already aborted before validate
+
+      let cancelCalled = false;
+
+      // Use a custom ReadableStream whose cancel() rejects asynchronously,
+      // bypassing vitest's spy infrastructure that may swallow rejections.
+      const leakingStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("Unauthorized"));
+          controller.close();
+        },
+        cancel(reason) {
+          cancelCalled = true;
+          return Promise.reject(new Error("cancel leaked"));
+        },
+      });
+
+      const validator = new HttpSessionValidator(async () =>
+        new Response(leakingStream, { status: 401 })
+      );
+
+      const result = await validator.validate(
+        "JSESSIONID=secret",
+        external.signal
+      );
+      expect(result).toBe(false);
+      expect(cancelCalled).toBe(true);
+
+      // Drain microtask + macrotask queues so any unhandled rejection fires.
+      await new Promise<void>((r) => setTimeout(r, 0));
+      await new Promise<void>((r) => setTimeout(r, 50));
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandledRejection);
+    }
+  });
 });
