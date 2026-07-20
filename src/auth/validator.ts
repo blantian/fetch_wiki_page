@@ -19,12 +19,33 @@ type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
 /**
  * Best-effort cancel/drain of a response body so the underlying connection
- * is released.  Never throws — cancel failure is always safe to suppress,
- * including asynchronous rejection from the ReadableStream controller.
+ * is released.  Awaits cancel settlement but races against `signal` abort
+ * so a never-settling cancel cannot hang the validate deadline.
+ * Never throws — cancel failure is always safe to suppress, including
+ * asynchronous rejection from the ReadableStream controller.
  */
-function safeCancel(response: Response): void {
+async function safeCancel(response: Response, signal?: AbortSignal): Promise<void> {
   try {
-    response.body?.cancel()?.catch(() => {});
+    const cancelPromise = response.body?.cancel();
+    if (!cancelPromise) return;
+    if (signal?.aborted) return;
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = (): void => { finish(); };
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      cancelPromise.then(finish, finish);
+
+      // Guard against abort between check and listener registration.
+      if (signal?.aborted) finish();
+    });
   } catch {
     // Best-effort cleanup; suppress all cancel failures.
   }
@@ -71,7 +92,7 @@ export class HttpSessionValidator implements SessionValidator {
         0,
         controller.signal
       );
-      return await this.isValidResponse(response);
+      return await this.isValidResponse(response, controller.signal);
     } catch {
       return false;
     } finally {
@@ -112,7 +133,7 @@ export class HttpSessionValidator implements SessionValidator {
 
       // Missing or empty Location — fail closed, single fetch.
       if (!location) {
-        safeCancel(response);
+        await safeCancel(response, signal);
         return response;
       }
 
@@ -121,25 +142,25 @@ export class HttpSessionValidator implements SessionValidator {
       try {
         resolvedUrl = new URL(location, url);
       } catch {
-        safeCancel(response);
+        await safeCancel(response, signal);
         return response;
       }
 
       // 登录重定向——会话无效
       if (location.toLowerCase().includes("login")) {
-        safeCancel(response);
+        await safeCancel(response, signal);
         return response;
       }
 
       // 跨域保护——仅允许同源跟随
       if (resolvedUrl.origin !== WIKI_ORIGIN) {
         // 跨域——不转发 Cookie，直接返回未认证
-        safeCancel(response);
+        await safeCancel(response, signal);
         return response;
       }
 
       // Same-origin redirect: cancel current body before following.
-      safeCancel(response);
+      await safeCancel(response, signal);
 
       return this.makeRequest(
         resolvedUrl.toString(),
@@ -156,9 +177,9 @@ export class HttpSessionValidator implements SessionValidator {
    * 判断响应是否代表有效会话。
    * 条件：2xx + JSON 对象 + username 为非空非 "anonymous" 的字符串。
    */
-  private async isValidResponse(response: Response): Promise<boolean> {
+  private async isValidResponse(response: Response, signal?: AbortSignal): Promise<boolean> {
     if (response.status < 200 || response.status >= 300) {
-      safeCancel(response);
+      await safeCancel(response, signal);
       return false;
     }
 

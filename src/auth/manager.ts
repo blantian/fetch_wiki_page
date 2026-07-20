@@ -636,6 +636,12 @@ export class ManagedBrowserAuth {
       cleanupFailed = true;
     }
     const drained = await operationResult;
+    // A late-settling cleanup-terminal rejection must take priority
+    // over the original timeout/abort so the manager persists the
+    // cleanup-failed flag and blocks further backend work.
+    if (drained.status === "rejected" && drained.reason instanceof AuthCleanupError) {
+      throw new CleanupFailedError();
+    }
     try {
       await hooks.onDrained?.(drained);
     } catch {

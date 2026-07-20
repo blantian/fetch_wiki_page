@@ -1,6 +1,30 @@
 import { describe, expect, it, vi } from "vitest";
 import { HttpSessionValidator } from "../../src/auth/validator.js";
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error("test condition was not reached");
+}
+
 function makeResponse(
   body: string,
   status: number,
@@ -247,6 +271,132 @@ describe("HttpSessionValidator", () => {
     const validator = new HttpSessionValidator(async () => tracked.response);
     expect(await validator.validate("JSESSIONID=secret")).toBe(true);
     expect(tracked.cancelSpy).not.toHaveBeenCalled();
+  });
+
+  // --- ordering: cancel must settle before next fetch / return ---
+
+  it("awaits body cancel before following a same-origin redirect", async () => {
+    const cancelGate = deferred<void>();
+    let cancelCalled = false;
+    let secondFetchStarted = false;
+
+    let callCount = 0;
+    const validator = new HttpSessionValidator(async (url) => {
+      callCount++;
+      if (callCount === 1) {
+        const response = makeResponse("", 302, { location: "/rest/api/user/current?v=2" });
+        if (response.body) {
+          vi.spyOn(response.body, "cancel").mockImplementation(() => {
+            cancelCalled = true;
+            return cancelGate.promise;
+          });
+        }
+        return response;
+      }
+      secondFetchStarted = true;
+      return makeResponse('{"username":"tester"}', 200);
+    });
+
+    const validatePromise = validator.validate("JSESSIONID=secret");
+    // Wait for cancel to be invoked.
+    await waitUntil(() => cancelCalled);
+    // Second fetch must NOT have started before cancel settles.
+    expect(secondFetchStarted).toBe(false);
+    cancelGate.resolve();
+    const result = await validatePromise;
+    expect(result).toBe(true);
+    expect(secondFetchStarted).toBe(true);
+  });
+
+  it("awaits body cancel before returning false for 401", async () => {
+    const cancelGate = deferred<void>();
+    let cancelCalled = false;
+    let returned = false;
+
+    const validator = new HttpSessionValidator(async () => {
+      const response = makeResponse("Unauthorized", 401);
+      if (response.body) {
+        vi.spyOn(response.body, "cancel").mockImplementation(() => {
+          cancelCalled = true;
+          return cancelGate.promise;
+        });
+      }
+      return response;
+    });
+
+    const validatePromise = validator.validate("JSESSIONID=secret").then((v) => {
+      returned = true;
+      return v;
+    });
+    await waitUntil(() => cancelCalled);
+    expect(returned).toBe(false);
+    cancelGate.resolve();
+    const result = await validatePromise;
+    expect(result).toBe(false);
+    expect(returned).toBe(true);
+  });
+
+  it("awaits body cancel before returning false for 403", async () => {
+    const cancelGate = deferred<void>();
+    let cancelCalled = false;
+    let returned = false;
+
+    const validator = new HttpSessionValidator(async () => {
+      const response = makeResponse("Forbidden", 403);
+      if (response.body) {
+        vi.spyOn(response.body, "cancel").mockImplementation(() => {
+          cancelCalled = true;
+          return cancelGate.promise;
+        });
+      }
+      return response;
+    });
+
+    const validatePromise = validator.validate("JSESSIONID=secret").then((v) => {
+      returned = true;
+      return v;
+    });
+    await waitUntil(() => cancelCalled);
+    expect(returned).toBe(false);
+    cancelGate.resolve();
+    const result = await validatePromise;
+    expect(result).toBe(false);
+    expect(returned).toBe(true);
+  });
+
+  // --- cancel robustness ---
+
+  it("swallows body cancel rejection safely", async () => {
+    const validator = new HttpSessionValidator(async () => {
+      const response = makeResponse("", 302, { location: "/login.action" });
+      if (response.body) {
+        vi.spyOn(response.body, "cancel").mockImplementation(() =>
+          Promise.reject(new Error("Cancel failed"))
+        );
+      }
+      return response;
+    });
+    // Must not throw — cancel rejection is always safe to suppress.
+    const result = await validator.validate("JSESSIONID=secret");
+    expect(result).toBe(false);
+  });
+
+  it("never-settling cancel is bounded by the single validate deadline", async () => {
+    const validator = new HttpSessionValidator(async () => {
+      const response = makeResponse("Unauthorized", 401);
+      if (response.body) {
+        vi.spyOn(response.body, "cancel").mockImplementation(
+          () => new Promise<never>(() => {}) // never settles
+        );
+      }
+      return response;
+    }, 50); // short timeout
+
+    const start = Date.now();
+    const result = await validator.validate("JSESSIONID=secret");
+    const elapsed = Date.now() - start;
+    expect(result).toBe(false);
+    expect(elapsed).toBeLessThan(500); // well within reason for 50ms timeout
   });
 
   // --- missing / invalid Location ---

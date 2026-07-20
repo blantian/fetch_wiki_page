@@ -30,7 +30,12 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 // Controllable lstat for fail-closed error-injection tests.
-const fsOverrides = { lstatError: null as (Error & { code?: string }) | null };
+const fsOverrides = {
+  lstatError: null as (Error & { code?: string }) | null,
+  mkdirCalls: 0,
+  chmodCalls: 0,
+  writeFileCalls: 0,
+};
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -40,6 +45,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     lstat: async (path: any) => {
       if (fsOverrides.lstatError) throw fsOverrides.lstatError;
       return realLstat(path);
+    },
+    mkdir: async (...args: any[]) => {
+      fsOverrides.mkdirCalls++;
+      return actual.mkdir(...args);
+    },
+    chmod: async (...args: any[]) => {
+      fsOverrides.chmodCalls++;
+      return actual.chmod(...args);
+    },
+    writeFile: async (...args: any[]) => {
+      fsOverrides.writeFileCalls++;
+      return actual.writeFile(...args);
     },
   };
 });
@@ -145,8 +162,15 @@ describe("ensureOwnedProfile", () => {
 
   it("rejects EIO on profileDir lstat and makes zero mutations", async () => {
     fsOverrides.lstatError = Object.assign(new Error("I/O error"), { code: "EIO" });
+    fsOverrides.mkdirCalls = 0;
+    fsOverrides.chmodCalls = 0;
+    fsOverrides.writeFileCalls = 0;
     try {
       await expect(ensureOwnedProfile("/tmp/any-path")).rejects.toThrow("I/O error");
+      // Prove no mutations: mkdir, chmod, writeFile must never be called.
+      expect(fsOverrides.mkdirCalls).toBe(0);
+      expect(fsOverrides.chmodCalls).toBe(0);
+      expect(fsOverrides.writeFileCalls).toBe(0);
     } finally {
       fsOverrides.lstatError = null;
     }
@@ -154,8 +178,14 @@ describe("ensureOwnedProfile", () => {
 
   it("rejects EMFILE on profileDir lstat and makes zero mutations", async () => {
     fsOverrides.lstatError = Object.assign(new Error("Too many open files"), { code: "EMFILE" });
+    fsOverrides.mkdirCalls = 0;
+    fsOverrides.chmodCalls = 0;
+    fsOverrides.writeFileCalls = 0;
     try {
       await expect(ensureOwnedProfile("/tmp/any-path")).rejects.toThrow("Too many open files");
+      expect(fsOverrides.mkdirCalls).toBe(0);
+      expect(fsOverrides.chmodCalls).toBe(0);
+      expect(fsOverrides.writeFileCalls).toBe(0);
     } finally {
       fsOverrides.lstatError = null;
     }
@@ -163,8 +193,14 @@ describe("ensureOwnedProfile", () => {
 
   it("rejects EACCES on profileDir lstat and makes zero mutations", async () => {
     fsOverrides.lstatError = Object.assign(new Error("Permission denied"), { code: "EACCES" });
+    fsOverrides.mkdirCalls = 0;
+    fsOverrides.chmodCalls = 0;
+    fsOverrides.writeFileCalls = 0;
     try {
       await expect(ensureOwnedProfile("/tmp/any-path")).rejects.toThrow("Permission denied");
+      expect(fsOverrides.mkdirCalls).toBe(0);
+      expect(fsOverrides.chmodCalls).toBe(0);
+      expect(fsOverrides.writeFileCalls).toBe(0);
     } finally {
       fsOverrides.lstatError = null;
     }

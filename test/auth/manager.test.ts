@@ -670,6 +670,48 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
     await session.close();
   });
 
+  it("drained late AuthCleanupError takes priority over timeout and blocks subsequent resolve", async () => {
+    // Regression: timeout/abort wins Promise.race, then backend.open later
+    // rejects with AuthCleanupError.  The cleanup failure must take priority
+    // over the original timeout, persist the cleanup-failed flag, and block
+    // further resolve attempts from opening the browser again.
+    const events: string[] = [];
+    const openGate = deferred<ControlledSession>();
+    const harness = createHarness({ events, timeout: 20 });
+
+    let openCount = 0;
+    const backend = (harness.auth as unknown as {
+      _backend: { open: () => Promise<ControlledSession> };
+    })._backend;
+    backend.open = async () => {
+      openCount++;
+      events.push("open");
+      return openGate.promise;
+    };
+
+    const first = harness.auth.resolveCookie();
+    // Wait for the timeout to fire and the code to reach await operationResult.
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+    // Late open rejects with AuthCleanupError — must take priority.
+    openGate.reject(new AuthCleanupError("Browser cleanup failed after navigation error."));
+
+    // First call: safe failure, not timeout.
+    await expect(first).rejects.toThrow(/^Authentication command failed\.$/);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed",
+      authenticated: false,
+      message: "Authentication command failed.",
+    });
+    expect(openCount).toBe(1);
+
+    // Second resolveCookie must be blocked — no additional open.
+    await expect(harness.auth.resolveCookie()).rejects.toThrow(
+      /^Authentication command failed\.$/
+    );
+    expect(openCount).toBe(1); // No second open.
+  });
+
   it("visible open cleanup error fails safe and blocks subsequent resolve/open/profile mutations", async () => {
     const events: string[] = [];
     const harness = createHarness({ events, sessions: [] });
