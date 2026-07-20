@@ -135,6 +135,12 @@ describe("removeOwnedProfile", () => {
     await expect(lstat(profile)).rejects.toThrow();
   });
 
+  it("normalizes missing directory to UnsafeProfileError (no raw ENOENT)", async () => {
+    await expect(removeOwnedProfile("/tmp/does-not-exist-wiki-profile-99999")).rejects.toThrow(
+      UnsafeProfileError
+    );
+  });
+
   it("refuses to remove an unmarked directory", async () => {
     const root = await mkdtemp(join(tmpdir(), "wiki-auth-"));
     const plain = join(root, "plain");

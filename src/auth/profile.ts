@@ -128,7 +128,18 @@ export async function ensureOwnedProfile(profileDir: string): Promise<void> {
  * 拒绝条件：目录为符号链接、标记不存在、标记为符号链接或非文件类型。
  */
 export async function removeOwnedProfile(profileDir: string): Promise<void> {
-  const stat = await lstat(profileDir);
+  let stat;
+  try {
+    stat = await lstat(profileDir);
+  } catch (e: any) {
+    // 缺失目录归一化为 UnsafeProfileError——避免原始 ENOENT 泄露路径
+    if (e?.code === "ENOENT") {
+      throw new UnsafeProfileError(
+        `Profile directory does not exist: ${profileDir}`
+      );
+    }
+    throw e;
+  }
   if (stat.isSymbolicLink()) {
     throw new UnsafeProfileError(
       `Refusing to follow symlink for profile removal: ${profileDir}`

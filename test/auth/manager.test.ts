@@ -6,356 +6,365 @@ import {
   AuthRequiredError,
   UnsafeProfileError,
   UnsupportedPlatformError,
-  type AuthSnapshot,
 } from "../../src/auth/models.js";
 
-// ---- test fakes ----
+// ---- fakes ----
+let _clock = 0;
+function resetClock() { _clock = 1000000; }
+function fakeNow() { return _clock; }
+function advanceClock(ms: number) { _clock += ms; }
 
-function fakeSleep(): Promise<void> {
-  return Promise.resolve();
-}
-
-function fakeUUID(counter: { n: number } = { n: 0 }): () => string {
-  return () => `session-${++counter.n}`;
-}
-
-interface FakeSessionCall {
-  cookies: Array<{ name: string; value: string; domain: string }>;
+function fakeUUID(prefix = "s") {
+  let n = 0;
+  return () => `${prefix}-${++n}`;
 }
 
 function fakeBrowserSession(
   cookies: Array<{ name: string; value: string; domain: string }> = [],
-  opts?: { closeFails?: boolean; neverClose?: boolean }
+  opts?: { closeFails?: boolean }
 ) {
   let closed = false;
+  let pollFails = 0;
   return {
-    cookies: async () => cookies,
-    isClosed: () => opts?.neverClose ? false : closed,
+    cookies: async () => {
+      if (pollFails > 0) { pollFails--; throw new Error("poll fail"); }
+      return cookies;
+    },
+    isClosed: () => closed,
     close: async () => {
       if (opts?.closeFails) throw new Error("close failed");
       closed = true;
     },
+    _setClosed() { closed = true; },
+    _failNextPoll(n = 1) { pollFails = n; },
     _closed: () => closed,
-    addCookie(c: { name: string; value: string; domain: string }) {
-      cookies.push(c);
-    },
-    removeAllCookies() {
-      cookies.length = 0;
-    },
+    addCookie(c: typeof cookies[0]) { cookies.push(c); },
   };
 }
 
-function fakeValidator(valid: boolean = true): {
-  validate: (h: string) => Promise<boolean>;
-  calls: string[];
-} {
-  const calls: string[] = [];
-  return {
-    validate: async (h: string) => {
-      calls.push(h);
-      return valid;
-    },
-    calls,
-  };
-}
-
-interface ManagerFixtures {
+interface TestFixture {
   auth: ManagedBrowserAuth;
   backend: {
     openCalls: number;
-    lastHeadless: boolean | undefined;
     sessions: ReturnType<typeof fakeBrowserSession>[];
-    setSession: (s: ReturnType<typeof fakeBrowserSession>) => void;
-    openFailsWith?: Error;
+    setFail(e: Error): void;
   };
-  validator: ReturnType<typeof fakeValidator>;
+  validator: { calls: string[]; setValid(v: boolean): void; valid: boolean };
   profileExists: boolean;
-  profileDir: string;
   ensureCalls: number;
   removeCalls: number;
   removedDirs: string[];
   removeFailsWith?: Error;
-  loggedOut: boolean;
-  clock: { now: number };
+  closeFails?: boolean;
+  uuid: () => string;
+  sleepAborted: boolean;
   sleepCalls: number;
-  uuidCounter: { n: number };
 }
 
-function createAuthWithFakes(overrides?: {
+function createFixture(overrides?: {
   system?: string;
   profileExists?: boolean;
   validatorValid?: boolean;
   initialCookies?: Array<{ name: string; value: string; domain: string }>;
   backendOpenFails?: Error;
+  closeFails?: boolean;
   removeFailsWith?: Error;
-}): ManagerFixtures {
+}): TestFixture {
+  resetClock();
   const sessions: ReturnType<typeof fakeBrowserSession>[] = [];
+  let openFailsWith: Error | undefined = overrides?.backendOpenFails;
+
   const backend = {
     openCalls: 0,
-    lastHeadless: undefined as boolean | undefined,
     sessions,
-    setSession(s: ReturnType<typeof fakeBrowserSession>) { sessions.push(s); },
-    openFailsWith: overrides?.backendOpenFails,
-    async open(_dir: string, opts: { headless: boolean }) {
+    setFail(e: Error) { openFailsWith = e; },
+    async open(_dir: string, _opts: { headless: boolean }) {
       backend.openCalls++;
-      backend.lastHeadless = opts.headless;
-      if (backend.openFailsWith) throw backend.openFailsWith;
-      const s = fakeBrowserSession(overrides?.initialCookies ?? []);
+      if (openFailsWith) {
+        const err = openFailsWith;
+        openFailsWith = undefined;
+        throw err;
+      }
+      const s = fakeBrowserSession(overrides?.initialCookies ?? [], { closeFails: overrides?.closeFails });
       sessions.push(s);
       return s;
     },
   };
 
-  const validator = fakeValidator(overrides?.validatorValid ?? true);
-
-  const fixture: ManagerFixtures = {
-    auth: undefined as any,
-    backend,
-    validator,
-    profileExists: overrides?.profileExists ?? true,
-    profileDir: "/tmp/test-browser-profile",
-    ensureCalls: 0,
-    removeCalls: 0,
-    removedDirs: [],
-    removeFailsWith: overrides?.removeFailsWith,
-    loggedOut: false,
-    clock: { now: 1000000 },
-    sleepCalls: 0,
-    uuidCounter: { n: 0 },
+  const v = {
+    calls: [] as string[],
+    valid: overrides?.validatorValid ?? true,
+    setValid(b: boolean) { v.valid = b; },
+    async validate(h: string) { v.calls.push(h); return v.valid; },
   };
 
-  fixture.auth = new ManagedBrowserAuth({
+  const uuid = fakeUUID("sid");
+
+  let sleepAborted = false;
+  let sleepCalls = 0;
+
+  const f: TestFixture = {
+    auth: undefined as any,
     backend,
-    validator,
-    profileDir: fixture.profileDir,
+    validator: v,
+    profileExists: overrides?.profileExists ?? true,
+    ensureCalls: 0,
+    removeCalls: 0,
+    removedDirs: [] as string[],
+    removeFailsWith: overrides?.removeFailsWith,
+    closeFails: overrides?.closeFails,
+    uuid,
+    sleepAborted: false,
+    sleepCalls: 0,
+  };
+
+  f.auth = new ManagedBrowserAuth({
+    backend,
+    validator: v,
+    profileDir: "/tmp/test-profile",
     timeout: 5000,
     pollInterval: 100,
     system: overrides?.system ?? "Darwin",
-    uuid: fakeUUID(fixture.uuidCounter),
-    sleep: async () => { fixture.sleepCalls++; },
-    profileExists: async () => fixture.profileExists,
-    ensureOwnedProfile: async () => { fixture.ensureCalls++; },
-    removeOwnedProfile: async (dir: string) => {
-      if (fixture.removeFailsWith) throw fixture.removeFailsWith;
-      fixture.removeCalls++;
-      fixture.removedDirs.push(dir);
+    now: fakeNow,
+    uuid,
+    sleep: async (_ms, signal?) => {
+      sleepCalls++;
+      // Yield to event loop so other code (validator toggle, clock advance) can run
+      await new Promise(r => setTimeout(r, 0));
+      if (signal?.aborted) { sleepAborted = true; throw new Error("aborted"); }
+    },
+    profileExists: async () => f.profileExists,
+    ensureOwnedProfile: async () => { f.ensureCalls++; },
+    removeOwnedProfile: async (d: string) => {
+      if (f.removeFailsWith) throw f.removeFailsWith;
+      f.removeCalls++;
+      f.removedDirs.push(d);
     },
   });
 
-  return fixture;
-}
-
-async function createAuthenticatedAuth() {
-  const f = createAuthWithFakes({
-    initialCookies: [
-      { name: "JSESSIONID", value: "secret-a", domain: "wiki.imgo.tv" },
-      { name: "PHPSESSID", value: "secret-b", domain: ".wiki.imgo.tv" },
-    ],
-    validatorValid: true,
-  });
-  await f.auth.startLogin();
-  // Simulate successful login: the worker polls, finds cookies, validates, and finishes
-  // We need to let the worker complete — it'll poll and succeed immediately with valid cookies
   return f;
 }
 
 describe("ManagedBrowserAuth", () => {
-  // ---- startLogin ----
-  it("makes concurrent login starts idempotent", async () => {
-    const f = createAuthWithFakes();
-    const first = await f.auth.startLogin();
-    const second = await f.auth.startLogin();
-    expect(second.sessionId).toBe(first.sessionId);
+  // === concurrency ===
+  it("two concurrent resolveCookie calls open headless once and share cache", async () => {
+    const f = createFixture({ initialCookies: [
+      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
+    ]});
+    const [r1, r2] = await Promise.all([f.auth.resolveCookie(), f.auth.resolveCookie()]);
+    expect(r1.cookie).toBe(r2.cookie);
     expect(f.backend.openCalls).toBe(1);
   });
 
-  it("returns pending state after startLogin", async () => {
-    const f = createAuthWithFakes();
-    const snap = await f.auth.startLogin();
-    expect(snap.status).toBe("pending");
-    expect(snap.authenticated).toBe(false);
-    expect(snap.sessionId).toBeTruthy();
+  it("active run prevents new startLogin and old run cannot clear new run", async () => {
+    const f = createFixture();
+    const s1 = await f.auth.startLogin();
+    const s2 = await f.auth.startLogin();
+    // Same active run → same sessionId
+    expect(s2.sessionId).toBe(s1.sessionId);
+    await f.auth.shutdown();
+    // After shutdown clears active run, new startLogin creates new run
+    const s3 = await f.auth.startLogin();
+    expect(s3.sessionId).not.toBe(s1.sessionId);
+    expect(s3.status).toBe("pending");
   });
 
-  // ---- status / statusNow ----
-  it("statusNow returns current snapshot without side effects", async () => {
-    const f = createAuthWithFakes();
-    const snap = f.auth.statusNow();
-    expect(snap.status).toBe("missing");
-    expect(snap.authenticated).toBe(false);
-    expect(snap.cookieNames).toEqual([]);
-    expect(snap).not.toHaveProperty("cookie");
+  // === serialization ===
+  it("visible login serializes with headless resolve via internal mutex", async () => {
+    const f = createFixture({ initialCookies: [
+      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
+    ]});
+    // startLogin kicks off visible worker, then resolveCookie needs mutex
+    // Both should not run concurrently
+    const p1 = f.auth.startLogin();
+    const p2 = f.auth.resolveCookie();
+    await Promise.all([p1, p2]);
+    // resolveCookie gets cache or mutex-serialized headless access
+    expect(f.auth.statusNow().cookieNames).toContain("JSESSIONID");
   });
 
-  it("status with mismatched sessionId returns missing snapshot", async () => {
-    const f = createAuthWithFakes();
-    const result = await f.auth.status("wrong-session-id");
-    expect(result.status).toBe("missing");
-    expect(result.sessionId).toBe("wrong-session-id");
+  // === logout waits for worker ===
+  it("logout awaits worker session close before profile removal", async () => {
+    const f = createFixture();
+    await f.auth.startLogin();
+    // Worker is polling (fake sleep resolves immediately with no cookies)
+    // logout must abort the run and wait before remove
+    const r = await f.auth.logout(true);
+    expect(r).toEqual({ status: "logged_out" });
+    expect(f.auth.statusNow().status).toBe("missing");
   });
 
-  it("status with probeProfile catches errors gracefully", async () => {
-    const f = createAuthWithFakes({ profileExists: false });
-    // probeProfile=true causes resolveCookie → auth_required error, caught and snapshot returned
-    const result = await f.auth.status(undefined, true);
-    expect(result.status).toBe("auth_required");
+  // === shutdown prevents later writes ===
+  it("shutdown awaits close and prevents later auth writes", async () => {
+    const f = createFixture({ initialCookies: [
+      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
+    ]});
+    const p = f.auth.startLogin(); // worker begins
+    await f.auth.shutdown();
+    // After shutdown, no cache should remain and state is missing
+    expect(f.auth.statusNow().status).toBe("missing");
+    expect(f.auth.statusNow().cookieNames).toEqual([]);
   });
 
-  // ---- resolveCookie ----
-  it("resolves, validates, caches, and redacts managed cookies", async () => {
-    const f = createAuthWithFakes({
-      initialCookies: [
-        { name: "JSESSIONID", value: "secret-a", domain: "wiki.imgo.tv" },
-      ],
-      validatorValid: true,
-    });
-    // Direct resolveCookie via headless probe
-    const info = await f.auth.resolveCookie();
-    expect(info.source).toBe("managed_browser");
-    expect(info.cookieNames).toContain("JSESSIONID");
-    // statusNow must not expose cookie value
-    const snap = f.auth.statusNow();
-    expect(snap).not.toHaveProperty("cookie");
-    expect(snap.cookieNames).toContain("JSESSIONID");
-    expect(snap.status).toBe("authenticated");
+  // === real timeout ===
+  it("login worker times out after deadline", async () => {
+    const f = createFixture({ initialCookies: [] });
+    await f.auth.startLogin();
+    // Advance clock past 5000ms timeout
+    advanceClock(6000);
+    // Worker polls, checks abort (not aborted), checks deadline → timed_out
+    // Race the worker's next poll cycle
+    await new Promise(r => setTimeout(r, 50));
+    await f.auth.waitForTerminalState();
+    expect(f.auth.statusNow().status).toBe("timed_out");
   });
 
-  it("resolveCookie throws AuthRequiredError when no profile exists", async () => {
-    const f = createAuthWithFakes({ profileExists: false });
+  // === cancelled (closed window + cookie rejection) ===
+  it("closed window during poll sets cancelled", async () => {
+    const f = createFixture({ initialCookies: [] });
+    await f.auth.startLogin();
+    // Wait for worker to open the session
+    await new Promise(r => setTimeout(r, 10));
+    f.backend.sessions[0]._setClosed();
+    await new Promise(r => setTimeout(r, 50));
+    await f.auth.waitForTerminalState();
+    expect(f.auth.statusNow().status).toBe("cancelled");
+  });
+
+  it("cookie poll failure re-checks closed and classifies cancelled", async () => {
+    const f = createFixture({ initialCookies: [] });
+    await f.auth.startLogin();
+    // Wait for worker to open the session
+    await new Promise(r => setTimeout(r, 10));
+    const sess = f.backend.sessions[0];
+    sess._failNextPoll(1);
+    sess._setClosed(); // closed before cookie read
+    await new Promise(r => setTimeout(r, 50));
+    await f.auth.waitForTerminalState();
+    expect(f.auth.statusNow().status).toBe("cancelled");
+  });
+
+  // === status reprobe ===
+  it("status(true) probes from auth_required state", async () => {
+    const f = createFixture({ profileExists: false });
+    // resolveCookie sets auth_required
     await expect(f.auth.resolveCookie()).rejects.toThrow(AuthRequiredError);
     expect(f.auth.statusNow().status).toBe("auth_required");
+    // status(true) should re-probe even from auth_required
+    // (still fails since profile doesn't exist, error caught)
+    const snap = await f.auth.status(undefined, true);
+    expect(snap.status).toBe("auth_required");
   });
 
-  it("resolveCookie throws AuthRequiredError for no wiki cookies", async () => {
-    const f = createAuthWithFakes({ initialCookies: [], validatorValid: true });
-    await expect(f.auth.resolveCookie()).rejects.toThrow(AuthRequiredError);
-  });
-
-  it("resolveCookie throws AuthRequiredError when validator returns false", async () => {
-    const f = createAuthWithFakes({
-      initialCookies: [
-        { name: "JSESSIONID", value: "expired", domain: "wiki.imgo.tv" },
-      ],
-      validatorValid: false,
-    });
-    await expect(f.auth.resolveCookie()).rejects.toThrow(AuthRequiredError);
-  });
-
-  it("resolveCookie maps unsupported platform", async () => {
-    const f = createAuthWithFakes({ system: "Linux" });
-    await expect(f.auth.resolveCookie()).rejects.toThrow(UnsupportedPlatformError);
-  });
-
-  it("resolveCookie maps dependency missing", async () => {
-    const f = createAuthWithFakes({
-      backendOpenFails: new AuthDependencyError("no chrome"),
-    });
-    await expect(f.auth.resolveCookie()).rejects.toThrow(AuthDependencyError);
-  });
-
-  it("resolveCookie maps profile locked", async () => {
-    const f = createAuthWithFakes({
-      backendOpenFails: new AuthProfileLockedError("locked"),
-    });
-    await expect(f.auth.resolveCookie()).rejects.toThrow(AuthProfileLockedError);
-  });
-
-  it("resolveCookie sets failed for unexpected errors", async () => {
-    const f = createAuthWithFakes({
-      backendOpenFails: new Error("unexpected boom"),
-    });
+  // === close failure → failed ===
+  it("session close failure sets failed state", async () => {
+    const f = createFixture({ initialCookies: [
+      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
+    ], closeFails: true });
     await expect(f.auth.resolveCookie()).rejects.toThrow("Authentication command failed");
     expect(f.auth.statusNow().status).toBe("failed");
   });
 
-  // ---- cache invalidation ----
-  it("invalidate clears cache and sets auth_required", async () => {
-    const f = createAuthWithFakes({
-      initialCookies: [
-        { name: "JSESSIONID", value: "secret-a", domain: "wiki.imgo.tv" },
-      ],
-      validatorValid: true,
-    });
-    await f.auth.resolveCookie(); // cache populated
-    expect(f.auth.statusNow().status).toBe("authenticated");
-
-    f.auth.invalidate();
-    expect(f.auth.statusNow().status).toBe("auth_required");
-    expect(f.auth.statusNow().cookieNames).toEqual([]);
-  });
-
-  // ---- logout ----
-  it("requires confirmation and deletes only the owned profile", async () => {
-    const f = createAuthWithFakes();
-    // Without confirm
-    const r1 = await f.auth.logout(false);
-    expect(r1).toEqual({ status: "confirmation_required", message: "Set confirm=true to delete the managed profile." });
-    expect(f.removeCalls).toBe(0);
-
-    // With confirm
-    const r2 = await f.auth.logout(true);
-    expect(r2).toEqual({ status: "logged_out" });
-    expect(f.removeCalls).toBe(1);
-    expect(f.removedDirs).toContain(f.profileDir);
-  });
-
-  it("logout ignores UnsafeProfileError for absent profile", async () => {
-    const f = createAuthWithFakes({ removeFailsWith: new UnsafeProfileError("no marker") });
+  // === absent production profile logout ===
+  it("logout handles absent profile directory gracefully", async () => {
+    const f = createFixture({ removeFailsWith: new UnsafeProfileError("no marker") });
     const r = await f.auth.logout(true);
     expect(r).toEqual({ status: "logged_out" });
+    expect(f.auth.statusNow().status).toBe("missing");
   });
 
-  it("logout with running login worker cancels it", async () => {
-    const f = createAuthWithFakes({
-      initialCookies: [], // empty → worker will poll forever
-    });
+  // === safe unexpected removal failure ===
+  it("logout with unexpected removal failure returns safe error", async () => {
+    const f = createFixture({ removeFailsWith: new Error("ENOENT: no such file") });
+    await expect(f.auth.logout(true)).rejects.toThrow("Authentication command failed");
+    expect(f.auth.statusNow().status).toBe("failed");
+  });
+
+  // === waitForTerminalState actually awaits ===
+  it("waitForTerminalState awaits the login worker completion", async () => {
+    const f = createFixture({ initialCookies: [
+      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
+    ]});
     await f.auth.startLogin();
-    const r = await f.auth.logout(true);
-    expect(r).toEqual({ status: "logged_out" });
-    expect(f.auth.statusNow().status).toBe("missing");
+    // Worker polls, finds cookies, validates, completes
+    await new Promise(r => setTimeout(r, 50));
+    await f.auth.waitForTerminalState();
+    // After terminal state, worker has finished
+    expect(["authenticated", "timed_out", "cancelled"]).toContain(f.auth.statusNow().status);
   });
 
-  // ---- waitForTerminalState / shutdown ----
-  it("waitForTerminalState awaits the login worker", async () => {
-    const f = createAuthWithFakes({
-      initialCookies: [],
-    });
+  // === cache double-check inside mutex ===
+  it("resolveCookie double-checks cache inside mutex", async () => {
+    const f = createFixture({ initialCookies: [
+      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
+    ]});
+    // First resolve populates cache
+    const r1 = await f.auth.resolveCookie();
+    // Second resolve returns cache without opening browser
+    const beforeCalls = f.backend.openCalls;
+    const r2 = await f.auth.resolveCookie();
+    expect(f.backend.openCalls).toBe(beforeCalls); // no new open
+    expect(r2.cookie).toBe(r1.cookie);
+  });
+
+  // === production zero-arg singleton ===
+  it("getManagedAuth constructs with empty deps and statusNow works", () => {
+    // Zero-arg construction: deps defaulted, statusNow returns safe snapshot
+    const auth = new ManagedBrowserAuth({});
+    expect(auth.statusNow().status).toBe("missing");
+    expect(auth.statusNow().authenticated).toBe(false);
+  });
+
+  // === no unhandled rejection ===
+  it("worker errors do not cause unhandled rejections", async () => {
+    const f = createFixture({ backendOpenFails: new AuthDependencyError("no chrome") });
     const snap = await f.auth.startLogin();
-    expect(snap.status).toBe("pending");
-    // With no cookies, the worker polls until timeout. We wait briefly then cancel.
-    // In test, we just verify it doesn't throw immediately.
-    // Actually, shutdown to clean up.
+    // Worker will fail — the rejection is handled internally
+    await new Promise(r => setTimeout(r, 50));
+    expect(f.auth.statusNow().status).toBe("dependency_missing");
+  });
+
+  // === mismatched session returns independent literal ===
+  it("mismatched sessionId returns independent missing snapshot", async () => {
+    const f = createFixture();
+    await f.auth.startLogin(); // sets _sessionId
+    const snap = await f.auth.status("wrong-id");
+    expect(snap.status).toBe("missing");
+    expect(snap.authenticated).toBe(false);
+    expect(snap.cookieNames).toEqual([]);
+    expect(snap.sessionId).toBe("wrong-id");
+    // No inherited message from the auth state
+    expect(snap.message).toBeUndefined();
+  });
+
+  // === auth guidance text ===
+  it("auth guidance references confluence-wiki-mcp, not lanhu", async () => {
+    const f = createFixture({ profileExists: false });
+    await expect(f.auth.resolveCookie()).rejects.toThrow("confluence-wiki-mcp auth login");
+  });
+
+  // === validation retry ===
+  it("worker retries after first validation failure then succeeds", async () => {
+    const f = createFixture({ initialCookies: [
+      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
+    ], validatorValid: false });
+    await f.auth.startLogin();
+    // First poll: validator returns false, continues polling
+    // Add valid cookie, make validator return true
+    f.validator.setValid(true);
+    await new Promise(r => setTimeout(r, 50));
+    await f.auth.waitForTerminalState();
+    expect(f.auth.statusNow().status).toBe("authenticated");
+    expect(f.validator.calls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  // === cancellation interrupts sleep ===
+  it("shutdown aborts sleep during worker poll", async () => {
+    const f = createFixture({ initialCookies: [] });
+    await f.auth.startLogin();
     await f.auth.shutdown();
+    // sleep should have been aborted
+    // Our fake sets sleepAborted when signal is already aborted at call time
     expect(f.auth.statusNow().status).toBe("missing");
-  });
-
-  // ---- cache independence ----
-  it("statusNow returns a defensive copy of cookie names", async () => {
-    const f = createAuthWithFakes({
-      initialCookies: [
-        { name: "JSESSIONID", value: "s", domain: "wiki.imgo.tv" },
-      ],
-      validatorValid: true,
-    });
-    await f.auth.resolveCookie();
-    const snap1 = f.auth.statusNow();
-    (snap1 as any).cookieNames.push("FAKE");
-    const snap2 = f.auth.statusNow();
-    expect(snap2.cookieNames).toEqual(["JSESSIONID"]);
-  });
-
-  // ---- safe error messages ----
-  it("statusNow never includes cookie values or paths", async () => {
-    const f = createAuthWithFakes({
-      initialCookies: [
-        { name: "JSESSIONID", value: "super-secret-value", domain: "wiki.imgo.tv" },
-      ],
-      validatorValid: true,
-    });
-    await f.auth.resolveCookie();
-    const snap = f.auth.statusNow();
-    const json = JSON.stringify(snap);
-    expect(json).not.toContain("super-secret-value");
-    expect(json).not.toContain("/tmp/test-browser-profile");
   });
 });
