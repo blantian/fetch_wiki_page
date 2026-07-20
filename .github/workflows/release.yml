@@ -120,7 +120,7 @@ jobs:
               pkg.name === "confluence-wiki-mcp-server" &&
               typeof pkg.version === "string" &&
               process.env.RELEASE_TAG === `v${pkg.version}` &&
-              server.name === "io.github.buluesky/confluence-wiki-mcp" &&
+              server.name === "io.github.blantian/confluence-wiki-mcp" &&
               server.version === pkg.version &&
               Array.isArray(server.packages) &&
               server.packages.length === 1 &&

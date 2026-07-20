@@ -45,8 +45,8 @@ export function validateSourceIdentity(pkg, lock, server, releaseTag) {
   if (lock.packages?.[""]?.version !== pkg.version) {
     errors.push('lock.packages[""].version must match pkg.version');
   }
-  if (server.name !== "io.github.buluesky/confluence-wiki-mcp") {
-    errors.push("server.name must be io.github.buluesky/confluence-wiki-mcp");
+  if (server.name !== "io.github.blantian/confluence-wiki-mcp") {
+    errors.push("server.name must be io.github.blantian/confluence-wiki-mcp");
   }
   if (server.version !== pkg.version) {
     errors.push("server.version must match pkg.version");

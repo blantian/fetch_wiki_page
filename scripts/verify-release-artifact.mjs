@@ -34,8 +34,8 @@ export function validateArtifactMetadata(pkgJson, serverJson, releaseTag) {
     errors.push(`RELEASE_TAG ${releaseTag} must equal v${pkgJson.version}`);
   }
 
-  if (serverJson.name !== "io.github.buluesky/confluence-wiki-mcp") {
-    errors.push("server.name must be io.github.buluesky/confluence-wiki-mcp");
+  if (serverJson.name !== "io.github.blantian/confluence-wiki-mcp") {
+    errors.push("server.name must be io.github.blantian/confluence-wiki-mcp");
   }
   if (pkgJson.version && serverJson.version !== pkgJson.version) {
     errors.push("server.version must match pkg.version");
