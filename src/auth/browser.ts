@@ -88,11 +88,11 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
         );
       }
 
-      // 精确 Profile 锁定签名——ProcessSingleton / exitCode=21 / 传统 in-use
+      // 精确 Profile 锁定签名——ProcessSingleton / exitCode=21（边界精确） / 传统 in-use
       if (
         msg.includes("processsingleton") ||
-        msg.includes("exitcode=21") ||
-        msg.includes("exit code 21") ||
+        /\bexitcode=21\b/.test(msg) ||
+        /\bexit code 21\b/.test(msg) ||
         (msg.includes("profile") &&
           (msg.includes("in use") || msg.includes("locked"))) ||
         (msg.includes("lock") &&

@@ -264,6 +264,30 @@ describe("PlaywrightBrowserBackend", () => {
     );
   });
 
+  it("rethrows exitCode=210 as unknown (boundary — not code 21)", async () => {
+    const fake = createFakePlaywright();
+    const origErr = new Error("exitCode=210");
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw origErr;
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      origErr
+    );
+  });
+
+  it("rethrows exit code 211 as unknown (boundary — not code 21)", async () => {
+    const fake = createFakePlaywright();
+    const origErr = new Error("Browser exit code 211");
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      throw origErr;
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
+      origErr
+    );
+  });
+
   it("rethrows unknown launchPersistentContext errors", async () => {
     const fake = createFakePlaywright();
     const unknownErr = new Error("Something completely unexpected");
