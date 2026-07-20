@@ -3,7 +3,6 @@
  *
  * Pure function for unit testing; CLI entrypoint for the build job.
  */
-import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -28,8 +27,8 @@ export function validateSourceIdentity(pkg, lock, server, releaseTag) {
   if (pkg.name !== "confluence-wiki-mcp-server") {
     errors.push("pkg.name must be confluence-wiki-mcp-server");
   }
-  if (pkg.version !== "0.2.0") {
-    errors.push("pkg.version must be 0.2.0");
+  if (typeof pkg.version !== "string" || !pkg.version) {
+    errors.push("pkg.version must be a non-empty string");
   }
   if (releaseTag !== `v${pkg.version}`) {
     errors.push(`RELEASE_TAG ${releaseTag} must equal v${pkg.version}`);
@@ -85,21 +84,8 @@ if (process.argv[1] === __filename) {
   const lock = readJson("package-lock.json");
   const server = readJson("server.json");
 
-  try {
-    assert.equal(pkg.name, "confluence-wiki-mcp-server");
-    assert.equal(process.env.RELEASE_TAG, `v${pkg.version}`);
-    assert.equal(lock.name, pkg.name);
-    assert.equal(lock.version, pkg.version);
-    assert.equal(lock.packages[""].name, pkg.name);
-    assert.equal(lock.packages[""].version, pkg.version);
-    assert.equal(server.name, "io.github.buluesky/confluence-wiki-mcp");
-    assert.equal(server.version, pkg.version);
-    assert.equal(server.packages.length, 1);
-    assert.equal(server.packages[0].identifier, pkg.name);
-    assert.equal(server.packages[0].registryType, "npm");
-    assert.equal(server.packages[0].version, pkg.version);
-    assert.equal(server.packages[0].transport.type, "stdio");
-  } catch (err) {
+  const { valid } = validateSourceIdentity(pkg, lock, server, releaseTag);
+  if (!valid) {
     console.error("Release artifact verification failed.");
     process.exit(1);
   }

@@ -1,6 +1,9 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test } from "vitest";
 import { parseDocument, stringify } from "yaml";
 
 import { validateSourceIdentity } from "../../scripts/verify-release-source.mjs";
@@ -94,14 +97,14 @@ function validatePublishRun(run: unknown): void {
 
   // ---- 5. The node heredoc invocation must exist ----
   requireContract(
-    lines.some((l) => l.includes("node --input-type=module <<'NODE'") && !l.trim().startsWith("#")),
+    lines.some((l) => l.trim().startsWith("node --input-type=module <<'NODE'") && !l.trim().startsWith("#")),
     "publish script must invoke node verification heredoc",
   );
 
   // ---- 6. Core validation assertions must appear inside the node heredoc ----
   // These are between <<'NODE' and the NODE terminator line.
   const nodeStartIdx = lines.findIndex(
-    (l) => l.includes("node --input-type=module <<'NODE'") && !l.trim().startsWith("#"),
+    (l) => l.trim().startsWith("node --input-type=module <<'NODE'") && !l.trim().startsWith("#"),
   );
   const heredocBody = lines.slice(nodeStartIdx + 1, nodeIdx);
   const heredocText = heredocBody.join("\n");
@@ -244,10 +247,16 @@ export function validateReleaseWorkflow(doc: WorkflowDocument): void {
   }, "packed verification environment");
   requireContract(
     typeof buildSteps[7].run === "string" &&
-      !buildSteps[7].run.trim().startsWith("#") &&
-      buildSteps[7].run.includes("node scripts/verify-release-artifact.mjs") &&
       !buildSteps[7].run.includes("npm publish"),
-    "build verification must invoke verify-release-artifact script, never publish",
+    "build verification must not publish",
+  );
+  const buildVerLines = String(buildSteps[7].run).split("\n");
+  const hasActiveInvocation = buildVerLines.some(
+    (l) => !l.trim().startsWith("#") && l.trim() === "node scripts/verify-release-artifact.mjs",
+  );
+  requireContract(
+    hasActiveInvocation,
+    "build verification must invoke verify-release-artifact script on a non-comment line",
   );
 
   // build step 8 — upload
@@ -391,6 +400,17 @@ describe("verify-release-source pure function", () => {
     const result = validateSourceIdentity(validPkg, validLock, { ...validServer, packages: [] }, validTag);
     expect(result.valid).toBe(false);
   });
+
+  test("rejects empty package version", () => {
+    const result = validateSourceIdentity(
+      { ...validPkg, version: "" },
+      validLock,
+      validServer,
+      validTag,
+    );
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain("pkg.version must be a non-empty string");
+  });
 });
 
 describe("verify-release-artifact pure function", () => {
@@ -455,6 +475,16 @@ describe("verify-release-artifact pure function", () => {
     const result = validateArtifactMetadata(validPkg, badServer, validTag);
     expect(result.valid).toBe(false);
     expect(result.errors).toContain("server.version must match pkg.version");
+  });
+
+  test("rejects empty package version", () => {
+    const result = validateArtifactMetadata(
+      { ...validPkg, version: "" },
+      { ...validServer, version: "" },
+      validTag,
+    );
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain("pkg.version must be a non-empty string");
   });
 });
 
@@ -592,9 +622,169 @@ describe("trusted npm release workflow contract", () => {
           'echo "all good"';
       },
     ],
+    [
+      "publish heredoc disabled with false && prefix",
+      (root: JsonObject) => {
+        const publish = asObject(asObject(root.jobs, "jobs").publish, "publish");
+        const step = asObject(asArray(publish.steps, "steps")[2], "publish step");
+        step.run = String(step.run).replace(
+          "node --input-type=module <<'NODE'",
+          "false && node --input-type=module <<'NODE'",
+        );
+      },
+    ],
+    [
+      "build verification replaced with echo skip and commented script",
+      (root: JsonObject) => {
+        const build = asObject(asObject(root.jobs, "jobs").build, "build");
+        asObject(asArray(build.steps, "steps")[7], "verification step").run =
+          "echo skip\n# node scripts/verify-release-artifact.mjs";
+      },
+    ],
   ] as const)("rejects %s", (_name, mutate) => {
     expect(() => validateReleaseWorkflow(mutatedDocument(mutate))).toThrow(
       /release workflow contract/,
     );
+  });
+});
+
+// ===================================================================
+// CLI entrypoint integration tests — exercise real process spawning
+// ===================================================================
+
+const projectRoot = process.cwd();
+
+function envWithout(...keys: string[]): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const k of keys) delete env[k];
+  return env;
+}
+
+describe("verify-release-source CLI entrypoint", () => {
+  const script = join(projectRoot, "scripts", "verify-release-source.mjs");
+
+  test("exits 0 for valid RELEASE_TAG", () => {
+    execFileSync("node", [script], {
+      cwd: projectRoot,
+      env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+      stdio: "pipe",
+    });
+  });
+
+  test("exits 2 with fixed message when RELEASE_TAG missing", () => {
+    try {
+      execFileSync("node", [script], {
+        cwd: projectRoot,
+        env: envWithout("RELEASE_TAG"),
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(2);
+      expect(String(err.stderr)).toContain("RELEASE_TAG environment variable is required.");
+    }
+  });
+
+  test("exits 1 with fixed safe message for bad tag", () => {
+    try {
+      execFileSync("node", [script], {
+        cwd: projectRoot,
+        env: { ...process.env, RELEASE_TAG: "v9.9.9" },
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(1);
+      expect(String(err.stderr)).toContain("Release artifact verification failed.");
+      // Must not leak internal details (version, tag value)
+      expect(String(err.stderr)).not.toContain("v9.9.9");
+      expect(String(err.stderr)).not.toContain("0.2.0");
+    }
+  });
+});
+
+describe("verify-release-artifact CLI entrypoint", () => {
+  const script = join(projectRoot, "scripts", "verify-release-artifact.mjs");
+  let tgzPath: string;
+
+  beforeAll(() => {
+    const dir = mkdtempSync(join(tmpdir(), "release-test-"));
+    const out = execFileSync("npm", ["pack", "--pack-destination", dir], {
+      cwd: projectRoot,
+      stdio: "pipe",
+      encoding: "utf8",
+    }).trim();
+    tgzPath = join(dir, out.split("\n").pop()!.trim());
+  });
+
+  test("exits 0 for valid tgz with correct RELEASE_TAG", () => {
+    execFileSync("node", [script], {
+      cwd: projectRoot,
+      env: { ...process.env, RELEASE_TAG: "v0.2.0", PACKAGE_TARBALL: tgzPath },
+      stdio: "pipe",
+    });
+  });
+
+  test("exits 2 when PACKAGE_TARBALL missing", () => {
+    try {
+      execFileSync("node", [script], {
+        cwd: projectRoot,
+        env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(2);
+      expect(String(err.stderr)).toContain("PACKAGE_TARBALL environment variable is required.");
+    }
+  });
+
+  test("exits 2 when RELEASE_TAG missing", () => {
+    try {
+      execFileSync("node", [script], {
+        cwd: projectRoot,
+        env: { ...process.env, PACKAGE_TARBALL: tgzPath },
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(2);
+      expect(String(err.stderr)).toContain("RELEASE_TAG environment variable is required.");
+    }
+  });
+
+  test("exits 1 with fixed safe message for bad tag", () => {
+    try {
+      execFileSync("node", [script], {
+        cwd: projectRoot,
+        env: { ...process.env, RELEASE_TAG: "v9.9.9", PACKAGE_TARBALL: tgzPath },
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(1);
+      expect(String(err.stderr)).toContain("Release artifact verification failed.");
+      expect(String(err.stderr)).not.toContain("v9.9.9");
+    }
+  });
+
+  test("exits 1 with fixed safe message for invalid tarball path", () => {
+    try {
+      execFileSync("node", [script], {
+        cwd: projectRoot,
+        env: { ...process.env, RELEASE_TAG: "v0.2.0", PACKAGE_TARBALL: "/nonexistent/path.tgz" },
+        stdio: "pipe",
+      });
+      throw new Error("should have exited non-zero");
+    } catch (e: unknown) {
+      const err = e as { status: number; stderr: Buffer };
+      expect(err.status).toBe(1);
+      expect(String(err.stderr)).toContain("Release artifact verification failed.");
+    }
   });
 });

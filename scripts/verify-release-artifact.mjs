@@ -8,7 +8,7 @@
  *
  * The env PACKAGE_TARBALL must point to a single .tgz file.
  */
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -28,8 +28,8 @@ export function validateArtifactMetadata(pkgJson, serverJson, releaseTag) {
   if (pkgJson.name !== "confluence-wiki-mcp-server") {
     errors.push("pkg.name must be confluence-wiki-mcp-server");
   }
-  if (typeof pkgJson.version !== "string") {
-    errors.push("pkg.version must be a string");
+  if (typeof pkgJson.version !== "string" || !pkgJson.version) {
+    errors.push("pkg.version must be a non-empty string");
   } else if (releaseTag !== `v${pkgJson.version}`) {
     errors.push(`RELEASE_TAG ${releaseTag} must equal v${pkgJson.version}`);
   }
@@ -71,7 +71,7 @@ export function validateArtifactMetadata(pkgJson, serverJson, releaseTag) {
  * @returns {object}
  */
 function extractJson(tarballPath, archivePath) {
-  const raw = execSync("tar", ["-xOf", tarballPath, archivePath], {
+  const raw = execFileSync("tar", ["-xOf", tarballPath, archivePath], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
