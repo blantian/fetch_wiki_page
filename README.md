@@ -11,7 +11,7 @@
 - 获取页面附件、评论、引用和资源列表
 - 聚合获取完整需求证据包（上下文、评论、引用、资产）
 - 托管 Chrome Profile 自动登录，无需手动复制 Cookie
-- 仅访问 `wiki.imgo.tv`，凭据永不离开本地
+- 仅向 `https://wiki.imgo.tv` 精确源发送 HTTPS 请求（含重定向）；凭据值永不进入日志、错误信息、状态或 MCP 响应
 
 ## 系统要求
 
@@ -82,20 +82,23 @@ confluence-wiki-mcp auth logout --confirm
 - `wiki_health_check` 为本地检查，不访问网络，不探测服务端。
 - `wiki_auth_status` 可主动探测 Profile 状态，但返回的快照永远不含凭据值。
 - 登出必须调用 `wiki_auth_logout` 并传 `confirm=true`，或 CLI `--confirm`，仅删除托管的标记 Profile。
-- 认证仅作用于 `wiki.imgo.tv` 及 `.wiki.imgo.tv` 域名，不会访问其他站点。
+- 所有请求（含重定向）仅允许 `https://wiki.imgo.tv` 精确源，拒绝其他源。
 - 401/403 响应会自动标记认证失效，提示运行 `confluence-wiki-mcp auth login`。
 - 托管 Chrome Profile 仅存在于本地 `~/Library/Application Support/confluence-wiki-mcp/browser-profile`；认证凭据从不通过 MCP 网络传输。
 
-## 常见错误
+## 认证状态
 
 | 状态 | 说明 | 处理 |
 |---|---|---|
+| `missing` | 尚未执行认证，Profile 不存在 | 运行 `confluence-wiki-mcp auth login` |
+| `pending` | 登录窗口已打开，等待用户完成认证 | 在浏览器中完成登录 |
+| `authenticated` | 认证有效，Cookie 已就绪 | 无需操作 |
 | `auth_required` | 凭据无效或过期 | 运行 `confluence-wiki-mcp auth login` |
+| `cancelled` | 登录窗口在认证完成前关闭 | 重新运行 `confluence-wiki-mcp auth login` |
+| `timed_out` | 登录窗口 5 分钟内未完成认证 | 重新运行 `confluence-wiki-mcp auth login` |
 | `unsupported_platform` | 仅在 macOS 支持 | 使用 macOS 设备 |
 | `dependency_missing` | Chrome 不可用或 playwright-core 缺失 | 确保 Google Chrome 已安装，重新安装本包 |
 | `profile_locked` | 托管 Profile 被其他进程占用 | 等待完成后重试 |
-| `cancelled` | 登录窗口在认证完成前关闭 | 重新运行 `confluence-wiki-mcp auth login` |
-| `timed_out` | 登录窗口 5 分钟内未完成认证 | 重新运行 `confluence-wiki-mcp auth login` |
 | `failed` | 认证命令执行失败 | 检查 Chrome 是否安装，重试 |
 
 ## 开发验证
@@ -111,7 +114,7 @@ npm pack --dry-run
 
 ### npm Trusted Publishing 前置条件
 
-正式发布使用 `release.yml` 工作流通过 OIDC Trusted Publishing 发布到 npm，附带 provenance 证明。首次发布前需满足以下前置条件：
+正式发布使用 `release.yml` 工作流通过 OIDC Trusted Publishing 发布到 npm，附带 provenance 证明。以下前置条件全部完成并验证通过之前，Trusted Publisher 引导发布和 v0.2.0 版本必须视为未完成。首次发布前需满足：
 
 1. 创建公开 GitHub 仓库，推送默认分支，确保 `.github/workflows/release.yml` 已包含在仓库中。
 2. 使用可控的临时凭据发布一个受审计的启动包（如 `0.1.0`），该启动包发布不创建 GitHub Release。
