@@ -3,6 +3,8 @@ import {
   ListToolsRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 
 import { getManagedAuth, type ManagedBrowserAuth } from "./auth/manager.js";
@@ -60,6 +62,62 @@ export interface ProductionMcpRuntime {
   auth: ManagedBrowserAuth;
   server: Server;
   shutdown: ShutdownCoordinator;
+}
+
+const SAFE_STDIO_ERROR = "Stdio runtime failed.";
+
+/** Connect stdio and translate input EOF into the shared runtime shutdown. */
+export async function connectStdioRuntime(
+  runtime: Pick<ProductionMcpRuntime, "server" | "shutdown">,
+  input: Readable = process.stdin,
+  output: Writable = process.stdout
+): Promise<void> {
+  const transport = new StdioServerTransport(input, output);
+  const previousOnClose = runtime.server.onclose;
+  let inputListenersAttached = true;
+
+  const removeInputListeners = (): void => {
+    if (!inputListenersAttached) return;
+    inputListenersAttached = false;
+    input.off("end", onInputClosed);
+    input.off("close", onInputClosed);
+  };
+  const restoreServerOnClose = (): void => {
+    if (runtime.server.onclose === onServerClose) {
+      runtime.server.onclose = previousOnClose;
+    }
+  };
+  const onInputClosed = (): void => {
+    removeInputListeners();
+    void runtime.shutdown.shutdown()
+      .catch(() => {
+        // EOF has no response channel; never expose cleanup details on stdout.
+      })
+      .finally(restoreServerOnClose);
+  };
+  const onServerClose = (): void => {
+    removeInputListeners();
+    restoreServerOnClose();
+    previousOnClose?.();
+  };
+
+  input.once("end", onInputClosed);
+  input.once("close", onInputClosed);
+  runtime.server.onclose = onServerClose;
+
+  try {
+    await runtime.server.connect(transport);
+    if (input.readableEnded || input.destroyed) onInputClosed();
+  } catch {
+    removeInputListeners();
+    restoreServerOnClose();
+    try {
+      await runtime.shutdown.shutdown();
+    } catch {
+      // The public failure below is fixed regardless of connect/cleanup cause.
+    }
+    throw new Error(SAFE_STDIO_ERROR);
+  }
 }
 
 /** Compose production dependencies once so CLI and MCP requests share one auth lifecycle. */

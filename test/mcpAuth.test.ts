@@ -9,7 +9,11 @@ import type { AuthSnapshot } from "../src/auth/models.js";
 import { createShutdownCoordinator, registerShutdownSignals } from "../src/cli.js";
 import { ConfluenceClient } from "../src/confluence.js";
 import { WikiHttpClient } from "../src/httpClient.js";
-import { createMcpServer, createProductionMcpRuntime } from "../src/mcpServer.js";
+import {
+  connectStdioRuntime,
+  createMcpServer,
+  createProductionMcpRuntime,
+} from "../src/mcpServer.js";
 
 function snapshot(overrides: Partial<AuthSnapshot> = {}): AuthSnapshot {
   return {
@@ -285,16 +289,66 @@ describe("production MCP composition", () => {
     }
   });
 
-  it("cleans up auth when the real stdio transport closes normally", async () => {
+  it("cleans up auth when the real stdio input reaches EOF", async () => {
     const auth = new ManagedBrowserAuth({ system: "Linux" });
     const shutdownAuth = vi.spyOn(auth, "shutdown");
     const runtime = createProductionMcpRuntime({ getAuth: () => auth });
-    const transport = new StdioServerTransport(new PassThrough(), new PassThrough());
-    await runtime.server.connect(transport);
+    const productionOnClose = runtime.server.onclose;
+    const existingOnClose = vi.fn(() => { productionOnClose?.(); });
+    runtime.server.onclose = existingOnClose;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    await connectStdioRuntime(runtime, input, output);
 
-    await transport.close();
+    input.end();
 
     await vi.waitFor(() => expect(shutdownAuth).toHaveBeenCalledOnce());
+    expect(runtime.server.transport).toBeUndefined();
+    expect(input.listenerCount("end")).toBe(0);
+    expect(input.listenerCount("close")).toBe(0);
+    expect(existingOnClose).toHaveBeenCalledOnce();
+    expect(runtime.server.onclose).toBe(existingOnClose);
+    expect(output.readableLength).toBe(0);
+  });
+
+  it("coalesces consecutive stdio end and close events", async () => {
+    const auth = new ManagedBrowserAuth({ system: "Linux" });
+    const shutdownAuth = vi.spyOn(auth, "shutdown");
+    const runtime = createProductionMcpRuntime({ getAuth: () => auth });
+    const closeServer = vi.spyOn(runtime.server, "close");
+    const input = new PassThrough();
+    await connectStdioRuntime(runtime, input, new PassThrough());
+
+    input.emit("end");
+    input.emit("close");
+
+    await vi.waitFor(() => expect(shutdownAuth).toHaveBeenCalledOnce());
+    expect(closeServer).toHaveBeenCalledOnce();
+    expect(input.listenerCount("end")).toBe(0);
+    expect(input.listenerCount("close")).toBe(0);
+  });
+
+  it("removes EOF listeners and sanitizes a real stdio connect failure", async () => {
+    const auth = new ManagedBrowserAuth({ system: "Linux" });
+    const shutdownAuth = vi.spyOn(auth, "shutdown");
+    const runtime = createProductionMcpRuntime({ getAuth: () => auth });
+    const input = new PassThrough();
+    const originalOn = input.on.bind(input);
+    vi.spyOn(input, "on").mockImplementation(((event: string, ...args: unknown[]) => {
+      if (event === "data") throw new Error("secret transport path");
+      return originalOn(event, ...(args as [(...values: unknown[]) => void]));
+    }) as typeof input.on);
+    const output = new PassThrough();
+
+    const result = connectStdioRuntime(runtime, input, output);
+
+    await expect(result).rejects.toThrow("Stdio runtime failed.");
+    await expect(result).rejects.not.toThrow("secret transport path");
+    expect(shutdownAuth).toHaveBeenCalledOnce();
+    expect(input.listenerCount("end")).toBe(0);
+    expect(input.listenerCount("close")).toBe(0);
+    expect(input.listenerCount("error")).toBe(0);
+    expect(output.readableLength).toBe(0);
   });
 
   it("returns one Promise and stops ingress before auth cleanup", async () => {

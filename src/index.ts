@@ -1,14 +1,11 @@
 #!/usr/bin/env node
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-
 import { registerShutdownSignals, runCli } from "./cli.js";
-import { createProductionMcpRuntime } from "./mcpServer.js";
+import { connectStdioRuntime, createProductionMcpRuntime } from "./mcpServer.js";
 
 const runtime = createProductionMcpRuntime();
 
 async function startServer(): Promise<void> {
-  const transport = new StdioServerTransport();
-  await runtime.server.connect(transport);
+  await connectStdioRuntime(runtime);
 }
 
 async function main(): Promise<void> {
