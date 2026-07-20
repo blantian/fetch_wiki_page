@@ -16,6 +16,7 @@ import {
   removeOwnedProfile,
 } from "./profile.js";
 import {
+  AuthCleanupError,
   AuthDependencyError,
   AuthProfileLockedError,
   AuthRequiredError,
@@ -507,7 +508,11 @@ export class ManagedBrowserAuth {
         }
       });
     } catch (error) {
-      if (error instanceof CleanupFailedError) throw new Error(MSG_FAILURE);
+      if (error instanceof CleanupFailedError || error instanceof AuthCleanupError) {
+        if (error instanceof AuthCleanupError) this._setCleanupFailure(epoch);
+        if (epoch === this._credentialEpoch) this._setFailed();
+        throw new Error(MSG_FAILURE);
+      }
       if (error instanceof OperationTimedOutError) {
         if (this._canWriteLoginAfterInterrupt(token, epoch)) {
           this._state = "timed_out";
@@ -548,7 +553,8 @@ export class ManagedBrowserAuth {
         },
       });
     } catch (error) {
-      if (error instanceof CleanupFailedError) this._setCleanupFailure(epoch);
+      if (error instanceof CleanupFailedError || error instanceof AuthCleanupError)
+        this._setCleanupFailure(epoch);
       throw error;
     }
   }
@@ -565,7 +571,8 @@ export class ManagedBrowserAuth {
         onInterrupt: async () => { await session.close(); },
       });
     } catch (error) {
-      if (error instanceof CleanupFailedError) this._setCleanupFailure(epoch);
+      if (error instanceof CleanupFailedError || error instanceof AuthCleanupError)
+        this._setCleanupFailure(epoch);
       throw error;
     }
   }
@@ -648,7 +655,7 @@ export class ManagedBrowserAuth {
   }
 
   private _mapResolveError(error: unknown, epoch: number, signal: AbortSignal): Error {
-    if (error instanceof CleanupFailedError) {
+    if (error instanceof CleanupFailedError || error instanceof AuthCleanupError) {
       this._setCleanupFailure(epoch);
       return new Error(MSG_FAILURE);
     }

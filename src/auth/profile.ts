@@ -94,7 +94,8 @@ export async function ensureOwnedProfile(profileDir: string): Promise<void> {
   let existingStat;
   try {
     existingStat = await lstat(profileDir);
-  } catch {
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
     // 路径不存在——正常进入创建流程
   }
 

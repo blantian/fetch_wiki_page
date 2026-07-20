@@ -9,6 +9,24 @@ function makeResponse(
   return new Response(body, { status, headers: new Headers(headers) });
 }
 
+/** Creates a Response whose body.cancel is spied so tests can assert cleanup. */
+function makeTrackableResponse(
+  body: string,
+  status: number,
+  headers?: Record<string, string>
+): { response: Response; cancelSpy: ReturnType<typeof vi.fn> } {
+  const response = new Response(body, { status, headers: new Headers(headers) });
+  const cancelSpy = vi.fn();
+  if (response.body) {
+    const origCancel = response.body.cancel.bind(response.body);
+    vi.spyOn(response.body, "cancel").mockImplementation((reason?: any) => {
+      cancelSpy(reason);
+      return origCancel(reason);
+    });
+  }
+  return { response, cancelSpy };
+}
+
 describe("HttpSessionValidator", () => {
   // --- successful auth ---
   it("classifies authenticated sessions from valid JSON identity", async () => {
@@ -177,6 +195,89 @@ describe("HttpSessionValidator", () => {
     expect(signals.length).toBe(2);
     // Both calls must use the same signal object
     expect(signals[0]).toBe(signals[1]);
+  });
+
+  // --- response body cleanup ---
+
+  it("cancels the first response body before following a same-origin redirect", async () => {
+    const tracked = makeTrackableResponse("", 302, { location: "/rest/api/user/current?v=2" });
+    const calls: Response[] = [];
+    const validator = new HttpSessionValidator(async (url) => {
+      calls.push(tracked.response);
+      if (calls.length === 1) return tracked.response;
+      return makeResponse('{"username":"tester"}', 200);
+    });
+    expect(await validator.validate("JSESSIONID=secret")).toBe(true);
+    expect(calls.length).toBe(2);
+    expect(tracked.cancelSpy).toHaveBeenCalledOnce();
+  });
+
+  it("cancels body on 401 response before returning false", async () => {
+    const tracked = makeTrackableResponse("Unauthorized", 401);
+    const validator = new HttpSessionValidator(async () => tracked.response);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    expect(tracked.cancelSpy).toHaveBeenCalledOnce();
+  });
+
+  it("cancels body on 403 response before returning false", async () => {
+    const tracked = makeTrackableResponse("Forbidden", 403);
+    const validator = new HttpSessionValidator(async () => tracked.response);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    expect(tracked.cancelSpy).toHaveBeenCalledOnce();
+  });
+
+  it("cancels body on login-redirect response", async () => {
+    const tracked = makeTrackableResponse("", 302, { location: "/login.action" });
+    const validator = new HttpSessionValidator(async () => tracked.response);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    // Cancelled in makeRequest (3xx branch) — may also be touched in
+    // isValidResponse (non-2xx); at-least-once is sufficient.
+    expect(tracked.cancelSpy).toHaveBeenCalled();
+  });
+
+  it("cancels body on cross-origin redirect response", async () => {
+    const tracked = makeTrackableResponse("", 302, { location: "https://evil.com/steal" });
+    const validator = new HttpSessionValidator(async () => tracked.response);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    expect(tracked.cancelSpy).toHaveBeenCalled();
+  });
+
+  it("does not cancel body after successful JSON consumption on 200", async () => {
+    const tracked = makeTrackableResponse('{"username":"tester"}', 200);
+    const validator = new HttpSessionValidator(async () => tracked.response);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(true);
+    expect(tracked.cancelSpy).not.toHaveBeenCalled();
+  });
+
+  // --- missing / invalid Location ---
+
+  it("fails closed with one fetch when 3xx response has no Location header", async () => {
+    const fetchCalls: number[] = [];
+    const validator = new HttpSessionValidator(async () => {
+      fetchCalls.push(1);
+      return makeResponse("", 302); // no Location header at all
+    });
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    expect(fetchCalls.length).toBe(1);
+  });
+
+  it("fails closed with one fetch when 3xx Location is unparseable", async () => {
+    const fetchCalls: number[] = [];
+    const validator = new HttpSessionValidator(async () => {
+      fetchCalls.push(1);
+      // Null byte makes the URL unparseable — TypeError from URL constructor.
+      return makeResponse("", 302, { location: "\x00bad" });
+    });
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    expect(fetchCalls.length).toBe(1);
+  });
+
+  it("cancels body on 3xx with missing Location", async () => {
+    const tracked = makeTrackableResponse("", 302); // no Location
+    const validator = new HttpSessionValidator(async () => tracked.response);
+    expect(await validator.validate("JSESSIONID=secret")).toBe(false);
+    // Cancelled in both makeRequest and isValidResponse; at-least-once is sufficient.
+    expect(tracked.cancelSpy).toHaveBeenCalled();
   });
 
   it("honors an external abort signal and removes its listener after draining fetch", async () => {

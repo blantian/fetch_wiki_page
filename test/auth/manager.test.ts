@@ -7,6 +7,7 @@ import {
 } from "../../src/auth/manager.js";
 import { PlaywrightBrowserBackend } from "../../src/auth/browser.js";
 import {
+  AuthCleanupError,
   AuthDependencyError,
   AuthProfileLockedError,
   AuthRequiredError,
@@ -667,6 +668,59 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
     );
     expect(harness.auth.statusNow().status).toBe("failed");
     await session.close();
+  });
+
+  it("visible open cleanup error fails safe and blocks subsequent resolve/open/profile mutations", async () => {
+    const events: string[] = [];
+    const harness = createHarness({ events, sessions: [] });
+
+    // Override backend.open to throw AuthCleanupError on every call.
+    let openCount = 0;
+    const backend = (harness.auth as unknown as {
+      _backend: { open: () => Promise<any> };
+    })._backend;
+    backend.open = async (_profileDir: string, options: { headless: boolean }) => {
+      openCount++;
+      events.push(`open:${options.headless ? "headless" : "visible"}`);
+      throw new AuthCleanupError("Browser cleanup failed after navigation error.");
+    };
+
+    // First login: startLogin always resolves with a snapshot.
+    const startSnap = await harness.auth.startLogin();
+    expect(startSnap.status).toBe("pending");
+
+    // The run rejects through waitForTerminalState.
+    await expect(harness.auth.waitForTerminalState()).rejects.toThrow(
+      /^Authentication command failed\.$/
+    );
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed",
+      authenticated: false,
+      message: "Authentication command failed.",
+    });
+    expect(openCount).toBe(1); // Only the first visible open was attempted.
+
+    // Subsequent resolveCookie must be blocked.
+    await expect(harness.auth.resolveCookie()).rejects.toThrow(
+      /^Authentication command failed\.$/
+    );
+    expect(openCount).toBe(1); // No additional open.
+
+    // Subsequent startLogin creates a new pending run that fails immediately
+    // (blocked by _cleanupFailed check inside _browserMutex).
+    const secondSnap = await harness.auth.startLogin();
+    expect(secondSnap.status).toBe("pending");
+    await expect(harness.auth.waitForTerminalState()).rejects.toThrow(
+      /^Authentication command failed\.$/
+    );
+    expect(harness.auth.statusNow().status).toBe("failed");
+    expect(openCount).toBe(1); // Still no additional open.
+
+    // Logout must be blocked.
+    await expect(harness.auth.logout(true)).rejects.toThrow(
+      /^Authentication command failed\.$/
+    );
+    expect(harness.removeCalls).toBe(0);
   });
 });
 

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { PlaywrightBrowserBackend } from "../../src/auth/browser.js";
-import { AuthDependencyError, AuthProfileLockedError } from "../../src/auth/models.js";
+import {
+  AuthCleanupError,
+  AuthDependencyError,
+  AuthProfileLockedError,
+} from "../../src/auth/models.js";
 
 function createFakePlaywright() {
   const state = {
@@ -308,6 +312,60 @@ describe("PlaywrightBrowserBackend", () => {
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     await expect(backend.open("/tmp/profile", { headless: true })).rejects.toThrow(
       unknownErr
+    );
+  });
+
+  // --- cleanup double-failure: goto + close both fail ---
+
+  it("propagates AuthCleanupError when both visible navigation and close fail", async () => {
+    const fake = createFakePlaywright();
+    // Make goto throw and close throw
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      return {
+        pages: () => [
+          {
+            goto: async () => { throw new Error("Navigation failed"); },
+            on: () => {},
+          },
+        ],
+        newPage: async () => ({
+          goto: async () => { throw new Error("Navigation failed"); },
+          on: () => {},
+        }),
+        cookies: async () => [],
+        on: () => {},
+        close: async () => { throw new Error("Close also failed"); },
+      };
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    await expect(backend.open("/tmp/profile", { headless: false })).rejects.toThrow(
+      AuthCleanupError
+    );
+  });
+
+  it("still throws original navigation error when close succeeds after goto failure", async () => {
+    const fake = createFakePlaywright();
+    fake.playwright.chromium.launchPersistentContext = async () => {
+      return {
+        pages: () => [
+          {
+            goto: async () => { throw new Error("Navigation failed"); },
+            on: () => {},
+          },
+        ],
+        newPage: async () => ({
+          goto: async () => { throw new Error("Navigation failed"); },
+          on: () => {},
+        }),
+        cookies: async () => [],
+        on: () => {},
+        close: async () => { /* succeeds */ },
+      };
+    };
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    // Original error preserved when close succeeds
+    await expect(backend.open("/tmp/profile", { headless: false })).rejects.toThrow(
+      "Navigation failed"
     );
   });
 });

@@ -4,7 +4,11 @@
  * 关闭持久化 BrowserContext 即关闭其浏览器进程。
  */
 
-import { AuthDependencyError, AuthProfileLockedError } from "./models.js";
+import {
+  AuthCleanupError,
+  AuthDependencyError,
+  AuthProfileLockedError,
+} from "./models.js";
 
 /** Wiki 登录页面 URL——可见模式下自动导航至此处。 */
 const WIKI_LOGIN_URL = "https://wiki.imgo.tv";
@@ -118,7 +122,15 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
       } catch (e) {
         try {
           await context.close();
-        } catch {}
+        } catch {
+          // Both navigation and cleanup failed — the context handle is
+          // lost.  Propagate a safe typed error so the manager can block
+          // further operations rather than retry with a possibly locked
+          // Profile.
+          throw new AuthCleanupError(
+            "Browser cleanup failed after navigation error."
+          );
+        }
         throw e;
       }
     }

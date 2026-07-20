@@ -17,6 +17,19 @@ const BROWSER_UA =
 /** 可通过依赖注入替换的 fetch 函数类型。 */
 type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
+/**
+ * Best-effort cancel/drain of a response body so the underlying connection
+ * is released.  Never throws — cancel failure is always safe to suppress,
+ * including asynchronous rejection from the ReadableStream controller.
+ */
+function safeCancel(response: Response): void {
+  try {
+    response.body?.cancel()?.catch(() => {});
+  } catch {
+    // Best-effort cleanup; suppress all cancel failures.
+  }
+}
+
 /** 会话验证协议：验证 Cookie 头是否代表有效会话。 */
 export interface SessionValidator {
   validate(cookieHeader: string, signal?: AbortSignal): Promise<boolean>;
@@ -95,19 +108,38 @@ export class HttpSessionValidator implements SessionValidator {
     });
 
     if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location") ?? "";
+      const location = (response.headers.get("location") ?? "").trim();
+
+      // Missing or empty Location — fail closed, single fetch.
+      if (!location) {
+        safeCancel(response);
+        return response;
+      }
+
+      // Unparseable Location — fail closed, single fetch.
+      let resolvedUrl: URL;
+      try {
+        resolvedUrl = new URL(location, url);
+      } catch {
+        safeCancel(response);
+        return response;
+      }
 
       // 登录重定向——会话无效
       if (location.toLowerCase().includes("login")) {
+        safeCancel(response);
         return response;
       }
 
       // 跨域保护——仅允许同源跟随
-      const resolvedUrl = new URL(location || "/", url);
       if (resolvedUrl.origin !== WIKI_ORIGIN) {
         // 跨域——不转发 Cookie，直接返回未认证
+        safeCancel(response);
         return response;
       }
+
+      // Same-origin redirect: cancel current body before following.
+      safeCancel(response);
 
       return this.makeRequest(
         resolvedUrl.toString(),
@@ -126,6 +158,7 @@ export class HttpSessionValidator implements SessionValidator {
    */
   private async isValidResponse(response: Response): Promise<boolean> {
     if (response.status < 200 || response.status >= 300) {
+      safeCancel(response);
       return false;
     }
 
@@ -133,8 +166,13 @@ export class HttpSessionValidator implements SessionValidator {
     try {
       data = await response.json();
     } catch {
+      // JSON read or parse failed.  The body is already consumed / locked /
+      // aborted — do NOT attempt cancel (it would race with the stream
+      // error and may throw "Invalid state: ReadableStream is locked").
       return false;
     }
+
+    // Body already consumed by json() — do NOT cancel.
 
     if (typeof data !== "object" || data === null || Array.isArray(data)) {
       return false;

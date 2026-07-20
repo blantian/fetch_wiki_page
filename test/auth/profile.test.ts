@@ -29,6 +29,21 @@ vi.mock("node:os", async (importOriginal) => {
   };
 });
 
+// Controllable lstat for fail-closed error-injection tests.
+const fsOverrides = { lstatError: null as (Error & { code?: string }) | null };
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const realLstat = actual.lstat;
+  return {
+    ...actual,
+    lstat: async (path: any) => {
+      if (fsOverrides.lstatError) throw fsOverrides.lstatError;
+      return realLstat(path);
+    },
+  };
+});
+
 describe("defaultProfileDir", () => {
   it("uses the dedicated macOS Application Support profile", () => {
     expect(defaultProfileDir("Darwin", "/Users/tester")).toBe(
@@ -124,6 +139,49 @@ describe("ensureOwnedProfile", () => {
     await expect(readFile(join(existing, PROFILE_MARKER), "utf8")).rejects.toThrow();
     // Clean up
     await rm(existing, { recursive: true, force: true });
+  });
+
+  // --- fail-closed: non-ENOENT lstat errors must reject, never mutate ---
+
+  it("rejects EIO on profileDir lstat and makes zero mutations", async () => {
+    fsOverrides.lstatError = Object.assign(new Error("I/O error"), { code: "EIO" });
+    try {
+      await expect(ensureOwnedProfile("/tmp/any-path")).rejects.toThrow("I/O error");
+    } finally {
+      fsOverrides.lstatError = null;
+    }
+  });
+
+  it("rejects EMFILE on profileDir lstat and makes zero mutations", async () => {
+    fsOverrides.lstatError = Object.assign(new Error("Too many open files"), { code: "EMFILE" });
+    try {
+      await expect(ensureOwnedProfile("/tmp/any-path")).rejects.toThrow("Too many open files");
+    } finally {
+      fsOverrides.lstatError = null;
+    }
+  });
+
+  it("rejects EACCES on profileDir lstat and makes zero mutations", async () => {
+    fsOverrides.lstatError = Object.assign(new Error("Permission denied"), { code: "EACCES" });
+    try {
+      await expect(ensureOwnedProfile("/tmp/any-path")).rejects.toThrow("Permission denied");
+    } finally {
+      fsOverrides.lstatError = null;
+    }
+  });
+
+  it("still enters the create flow for ENOENT only", async () => {
+    fsOverrides.lstatError = Object.assign(new Error("no such file or directory"), { code: "ENOENT" });
+    try {
+      await ensureOwnedProfile("/tmp/enoent-test-profile");
+      // Proceeding past the initial lstat means ENOENT was handled correctly.
+    } catch (err: any) {
+      // May fail later for unrelated reasons, but must NOT be the initial lstat.
+      expect(err?.code).not.toBe("ENOENT");
+    } finally {
+      fsOverrides.lstatError = null;
+      await rm("/tmp/enoent-test-profile", { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
 

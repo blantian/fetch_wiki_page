@@ -92,3 +92,15 @@ export class AuthRequiredError extends Error {
     this.name = "AuthRequiredError";
   }
 }
+
+/**
+ * Browser cleanup failure that must propagate without exposing navigation
+ * or close secret details.  Manager treats this as terminal: it sets the
+ * persistent cleanup-failed flag and blocks further profile/browser work.
+ */
+export class AuthCleanupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthCleanupError";
+  }
+}
