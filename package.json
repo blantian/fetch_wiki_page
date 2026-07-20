@@ -1,23 +1,45 @@
 {
   "name": "confluence-wiki-mcp-server",
-  "version": "0.1.0",
-  "description": "MCP stdio server for fetching Confluence Wiki pages as Markdown with cookie authentication.",
+  "version": "0.2.0",
+  "description": "MCP stdio server for fetching Confluence Wiki pages with managed browser authentication.",
   "type": "module",
   "main": "dist/index.js",
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "README.md",
+    "LICENSE",
+    "server.json"
+  ],
   "bin": {
     "confluence-wiki-mcp": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "clean": "node --input-type=module --eval \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\"",
     "test": "vitest run",
     "dev": "tsx src/index.ts"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18.17"
+  },
+  "os": [
+    "darwin"
+  ],
+  "author": "buluesky",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/buluesky/fetch_wiki_page.git"
+  },
+  "homepage": "https://github.com/buluesky/fetch_wiki_page#readme",
+  "bugs": {
+    "url": "https://github.com/buluesky/fetch_wiki_page/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.4",
     "cheerio": "^1.0.0",
+    "playwright-core": "^1.61.1",
     "turndown": "^7.2.0",
     "turndown-plugin-gfm": "^1.0.2",
     "undici": "^6.21.3",
@@ -28,6 +50,7 @@
     "@types/turndown": "^5.0.5",
     "tsx": "^4.20.3",
     "typescript": "^5.8.3",
-    "vitest": "^3.2.4"
+    "vitest": "^3.2.4",
+    "yaml": "^2.9.0"
   }
 }

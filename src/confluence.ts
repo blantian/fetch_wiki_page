@@ -221,7 +221,7 @@ export function extractPageIdFromUrl(url: string): string | undefined {
 }
 
 export class ConfluenceClient {
-  constructor(private readonly http = new WikiHttpClient()) {}
+  constructor(private readonly http: WikiHttpClient) {}
 
   async fetchWikiPage(input: FetchWikiPageInput): Promise<FetchWikiPageResult> {
     const raw = await this.fetchRawPage(input);

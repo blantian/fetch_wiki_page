@@ -1,16 +1,29 @@
 #!/usr/bin/env node
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { registerShutdownSignals, runCli } from "./cli.js";
+import { connectStdioRuntime, createProductionMcpRuntime } from "./mcpServer.js";
 
-import { createMcpServer } from "./mcpServer.js";
+const runtime = createProductionMcpRuntime();
 
-async function main(): Promise<void> {
-  const server = createMcpServer();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+async function startServer(): Promise<void> {
+  await connectStdioRuntime(runtime);
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  console.error(JSON.stringify({ error: message }));
+async function main(): Promise<void> {
+  const unregisterSignals = registerShutdownSignals(runtime.shutdown);
+  const result = await runCli(process.argv.slice(2), {
+    startServer,
+    auth: runtime.auth,
+    shutdown: runtime.shutdown,
+    stdout: (value) => { process.stdout.write(value); },
+    stderr: (value) => { process.stderr.write(value); },
+  });
+  if (result !== undefined) {
+    unregisterSignals();
+    process.exitCode = result;
+  }
+}
+
+main().catch(() => {
+  console.error(JSON.stringify({ status: "failed", message: "Command failed." }));
   process.exitCode = 1;
 });
