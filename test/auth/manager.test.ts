@@ -1,370 +1,639 @@
-import { describe, expect, it } from "vitest";
-import { ManagedBrowserAuth } from "../../src/auth/manager.js";
+import { type as osType } from "node:os";
+import { describe, expect, it, vi } from "vitest";
+import {
+  ManagedBrowserAuth,
+  abortableSleep,
+  getManagedAuth,
+} from "../../src/auth/manager.js";
+import { PlaywrightBrowserBackend } from "../../src/auth/browser.js";
 import {
   AuthDependencyError,
   AuthProfileLockedError,
   AuthRequiredError,
+  ProfileNotFoundError,
   UnsafeProfileError,
   UnsupportedPlatformError,
 } from "../../src/auth/models.js";
+import { defaultProfileDir } from "../../src/auth/profile.js";
+import { HttpSessionValidator } from "../../src/auth/validator.js";
 
-// ---- fakes ----
-let _clock = 0;
-function resetClock() { _clock = 1000000; }
-function fakeNow() { return _clock; }
-function advanceClock(ms: number) { _clock += ms; }
+type WikiCookie = { name: string; value: string; domain: string };
 
-function fakeUUID(prefix = "s") {
-  let n = 0;
-  return () => `${prefix}-${++n}`;
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
 }
 
-function fakeBrowserSession(
-  cookies: Array<{ name: string; value: string; domain: string }> = [],
-  opts?: { closeFails?: boolean }
-) {
-  let closed = false;
-  let pollFails = 0;
-  return {
-    cookies: async () => {
-      if (pollFails > 0) { pollFails--; throw new Error("poll fail"); }
-      return cookies;
-    },
-    isClosed: () => closed,
-    close: async () => {
-      if (opts?.closeFails) throw new Error("close failed");
-      closed = true;
-    },
-    _setClosed() { closed = true; },
-    _failNextPoll(n = 1) { pollFails = n; },
-    _closed: () => closed,
-    addCookie(c: typeof cookies[0]) { cookies.push(c); },
-  };
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
-interface TestFixture {
-  auth: ManagedBrowserAuth;
-  backend: {
-    openCalls: number;
-    sessions: ReturnType<typeof fakeBrowserSession>[];
-    setFail(e: Error): void;
-  };
-  validator: { calls: string[]; setValid(v: boolean): void; valid: boolean };
-  profileExists: boolean;
-  ensureCalls: number;
-  removeCalls: number;
-  removedDirs: string[];
-  removeFailsWith?: Error;
-  closeFails?: boolean;
-  uuid: () => string;
-  sleepAborted: boolean;
-  sleepCalls: number;
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error("test condition was not reached");
 }
 
-function createFixture(overrides?: {
-  system?: string;
-  profileExists?: boolean;
-  validatorValid?: boolean;
-  initialCookies?: Array<{ name: string; value: string; domain: string }>;
-  backendOpenFails?: Error;
-  closeFails?: boolean;
-  removeFailsWith?: Error;
-}): TestFixture {
-  resetClock();
-  const sessions: ReturnType<typeof fakeBrowserSession>[] = [];
-  let openFailsWith: Error | undefined = overrides?.backendOpenFails;
+const WIKI_COOKIE: WikiCookie = {
+  name: "JSESSIONID",
+  value: "secret",
+  domain: "wiki.imgo.tv",
+};
 
-  const backend = {
-    openCalls: 0,
-    sessions,
-    setFail(e: Error) { openFailsWith = e; },
-    async open(_dir: string, _opts: { headless: boolean }) {
-      backend.openCalls++;
-      if (openFailsWith) {
-        const err = openFailsWith;
-        openFailsWith = undefined;
-        throw err;
+class ControlledSession {
+  closeGate: Deferred<void> | undefined;
+  closeError: Error | undefined;
+  cookiesCalls = 0;
+  closeCalls = 0;
+  private closed = false;
+  private onClosed: (() => void) | undefined;
+
+  constructor(
+    private readonly events: string[],
+    private readonly cookiesImpl: () => Promise<WikiCookie[]>,
+    options: { closeGate?: Deferred<void>; closeError?: Error } = {}
+  ) {
+    this.closeGate = options.closeGate;
+    this.closeError = options.closeError;
+  }
+
+  attach(onClosed: () => void): void {
+    this.onClosed = onClosed;
+  }
+
+  async cookies(): Promise<WikiCookie[]> {
+    this.cookiesCalls += 1;
+    this.events.push("cookies");
+    return this.cookiesImpl();
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  close(): Promise<void> {
+    this.closeCalls += 1;
+    this.events.push("close:start");
+    return (async () => {
+      if (this.closeGate) await this.closeGate.promise;
+      if (this.closeError) {
+        const error = this.closeError;
+        this.closeError = undefined;
+        throw error;
       }
-      const s = fakeBrowserSession(overrides?.initialCookies ?? [], { closeFails: overrides?.closeFails });
-      sessions.push(s);
-      return s;
-    },
-  };
+      if (!this.closed) {
+        this.closed = true;
+        this.onClosed?.();
+      }
+      this.events.push("close:end");
+    })();
+  }
 
-  const v = {
-    calls: [] as string[],
-    valid: overrides?.validatorValid ?? true,
-    setValid(b: boolean) { v.valid = b; },
-    async validate(h: string) { v.calls.push(h); return v.valid; },
-  };
-
-  const uuid = fakeUUID("sid");
-
-  let sleepAborted = false;
-  let sleepCalls = 0;
-
-  const f: TestFixture = {
-    auth: undefined as any,
-    backend,
-    validator: v,
-    profileExists: overrides?.profileExists ?? true,
-    ensureCalls: 0,
-    removeCalls: 0,
-    removedDirs: [] as string[],
-    removeFailsWith: overrides?.removeFailsWith,
-    closeFails: overrides?.closeFails,
-    uuid,
-    sleepAborted: false,
-    sleepCalls: 0,
-  };
-
-  f.auth = new ManagedBrowserAuth({
-    backend,
-    validator: v,
-    profileDir: "/tmp/test-profile",
-    timeout: 5000,
-    pollInterval: 100,
-    system: overrides?.system ?? "Darwin",
-    now: fakeNow,
-    uuid,
-    sleep: async (_ms, signal?) => {
-      sleepCalls++;
-      // Yield to event loop so other code (validator toggle, clock advance) can run
-      await new Promise(r => setTimeout(r, 0));
-      if (signal?.aborted) { sleepAborted = true; throw new Error("aborted"); }
-    },
-    profileExists: async () => f.profileExists,
-    ensureOwnedProfile: async () => { f.ensureCalls++; },
-    removeOwnedProfile: async (d: string) => {
-      if (f.removeFailsWith) throw f.removeFailsWith;
-      f.removeCalls++;
-      f.removedDirs.push(d);
-    },
-  });
-
-  return f;
+  closeFromBrowser(): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.onClosed?.();
+    }
+  }
 }
 
-describe("ManagedBrowserAuth", () => {
-  // === concurrency ===
-  it("two concurrent resolveCookie calls open headless once and share cache", async () => {
-    const f = createFixture({ initialCookies: [
-      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
-    ]});
-    const [r1, r2] = await Promise.all([f.auth.resolveCookie(), f.auth.resolveCookie()]);
-    expect(r1.cookie).toBe(r2.cookie);
-    expect(f.backend.openCalls).toBe(1);
+interface Harness {
+  auth: ManagedBrowserAuth;
+  events: string[];
+  openCalls: Array<{ headless: boolean; timeoutMs?: number }>;
+  readonly maxOpenSessions: number;
+  readonly removeCalls: number;
+  profilePresent: boolean;
+}
+
+function createHarness(options: {
+  sessions?: ControlledSession[];
+  events?: string[];
+  validate?: (header: string) => Promise<boolean>;
+  profilePresent?: boolean;
+  removeError?: Error;
+  timeout?: number;
+  pollInterval?: number;
+  system?: string;
+  now?: () => number;
+} = {}): Harness {
+  const events = options.events ?? [];
+  const sessions = [...(options.sessions ?? [])];
+  const openCalls: Array<{ headless: boolean; timeoutMs?: number }> = [];
+  let activeSessions = 0;
+  let maxOpenSessions = 0;
+  let removeCalls = 0;
+  let profilePresent = options.profilePresent ?? true;
+  let id = 0;
+  const harness = {} as Harness;
+
+  const auth = new ManagedBrowserAuth({
+    backend: {
+      async open(_profileDir, openOptions) {
+        events.push(`open:${openOptions.headless ? "headless" : "visible"}`);
+        openCalls.push(openOptions);
+        const session = sessions.shift();
+        if (!session) throw new Error("No fake session queued");
+        activeSessions += 1;
+        maxOpenSessions = Math.max(maxOpenSessions, activeSessions);
+        session.attach(() => { activeSessions -= 1; });
+        return session;
+      },
+    },
+    validator: { validate: options.validate ?? (async () => true) },
+    profileDir: "/tmp/managed-auth-test-profile",
+    profileExists: async () => profilePresent,
+    ensureOwnedProfile: async () => { events.push("ensure"); },
+    removeOwnedProfile: async () => {
+      events.push("remove");
+      removeCalls += 1;
+      if (options.removeError) throw options.removeError;
+      profilePresent = false;
+    },
+    timeout: options.timeout ?? 1000,
+    pollInterval: options.pollInterval ?? 5,
+    system: options.system ?? "Darwin",
+    now: options.now,
+    uuid: () => `login-${++id}`,
+    sleep: abortableSleep,
   });
 
-  it("active run prevents new startLogin and old run cannot clear new run", async () => {
-    const f = createFixture();
-    const s1 = await f.auth.startLogin();
-    const s2 = await f.auth.startLogin();
-    // Same active run → same sessionId
-    expect(s2.sessionId).toBe(s1.sessionId);
-    await f.auth.shutdown();
-    // After shutdown clears active run, new startLogin creates new run
-    const s3 = await f.auth.startLogin();
-    expect(s3.sessionId).not.toBe(s1.sessionId);
-    expect(s3.status).toBe("pending");
+  Object.defineProperties(harness, {
+    auth: { value: auth, enumerable: true },
+    events: { value: events, enumerable: true },
+    openCalls: { value: openCalls, enumerable: true },
+    maxOpenSessions: { get: () => maxOpenSessions, enumerable: true },
+    removeCalls: { get: () => removeCalls, enumerable: true },
+    profilePresent: {
+      get: () => profilePresent,
+      set: (value: boolean) => { profilePresent = value; },
+      enumerable: true,
+    },
+  });
+  return harness;
+}
+
+describe("ManagedBrowserAuth concurrency and lifecycle", () => {
+  it("holds the mutex for the full visible login before a headless resolve", async () => {
+    const events: string[] = [];
+    const visibleCookies = deferred<WikiCookie[]>();
+    const visible = new ControlledSession(events, () => visibleCookies.promise);
+    const headless = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ events, sessions: [visible, headless] });
+
+    await harness.auth.startLogin();
+    await waitUntil(() => visible.cookiesCalls === 1);
+    const resolvePromise = harness.auth.resolveCookie();
+    await Promise.resolve();
+    expect(harness.openCalls).toHaveLength(1);
+
+    visible.closeFromBrowser();
+    visibleCookies.reject(new Error("context closed"));
+    await harness.auth.waitForTerminalState();
+    const cookie = await resolvePromise;
+
+    expect(cookie.cookieNames).toEqual(["JSESSIONID"]);
+    expect(harness.openCalls.map((call) => call.headless)).toEqual([false, true]);
+    expect(harness.maxOpenSessions).toBe(1);
+    expect(visible.closeCalls).toBe(1);
+    expect(headless.closeCalls).toBe(1);
   });
 
-  // === serialization ===
-  it("visible login serializes with headless resolve via internal mutex", async () => {
-    const f = createFixture({ initialCookies: [
-      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
-    ]});
-    // startLogin kicks off visible worker, then resolveCookie needs mutex
-    // Both should not run concurrently
-    const p1 = f.auth.startLogin();
-    const p2 = f.auth.resolveCookie();
-    await Promise.all([p1, p2]);
-    // resolveCookie gets cache or mutex-serialized headless access
-    expect(f.auth.statusNow().cookieNames).toContain("JSESSIONID");
+  it("coalesces two headless resolves into one browser open", async () => {
+    const events: string[] = [];
+    const validation = deferred<boolean>();
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ events, sessions: [session], validate: () => validation.promise });
+
+    const first = harness.auth.resolveCookie();
+    await waitUntil(() => session.cookiesCalls === 1);
+    const second = harness.auth.resolveCookie();
+    await Promise.resolve();
+    expect(harness.openCalls).toHaveLength(1);
+
+    validation.resolve(true);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(secondResult).toEqual(firstResult);
+    expect(harness.openCalls).toHaveLength(1);
+    expect(session.closeCalls).toBe(1);
   });
 
-  // === logout waits for worker ===
-  it("logout awaits worker session close before profile removal", async () => {
-    const f = createFixture();
-    await f.auth.startLogin();
-    // Worker is polling (fake sleep resolves immediately with no cookies)
-    // logout must abort the run and wait before remove
-    const r = await f.auth.logout(true);
-    expect(r).toEqual({ status: "logged_out" });
-    expect(f.auth.statusNow().status).toBe("missing");
+  it("logout waits for login close before removal and clears a prior resolve cache", async () => {
+    const events: string[] = [];
+    const cachedSession = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const pollGate = deferred<WikiCookie[]>();
+    const closeGate = deferred<void>();
+    const visible = new ControlledSession(events, () => pollGate.promise, { closeGate });
+    const harness = createHarness({ events, sessions: [cachedSession, visible] });
+
+    await harness.auth.resolveCookie();
+    await harness.auth.startLogin();
+    await waitUntil(() => visible.cookiesCalls === 1);
+    const logout = harness.auth.logout(true);
+    await waitUntil(() => visible.closeCalls === 1);
+    expect(harness.removeCalls).toBe(0);
+
+    closeGate.resolve();
+    await expect(logout).resolves.toEqual({ status: "logged_out" });
+    expect(events.indexOf("close:end")).toBeLessThan(events.indexOf("remove"));
+    expect(harness.auth.statusNow()).toMatchObject({ status: "missing", cookieNames: [] });
   });
 
-  // === shutdown prevents later writes ===
-  it("shutdown awaits close and prevents later auth writes", async () => {
-    const f = createFixture({ initialCookies: [
-      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
-    ]});
-    const p = f.auth.startLogin(); // worker begins
-    await f.auth.shutdown();
-    // After shutdown, no cache should remain and state is missing
-    expect(f.auth.statusNow().status).toBe("missing");
-    expect(f.auth.statusNow().cookieNames).toEqual([]);
+  it("orders an in-flight resolve before logout deletion without a stale write", async () => {
+    const events: string[] = [];
+    const validation = deferred<boolean>();
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ events, sessions: [session], validate: () => validation.promise });
+
+    const resolve = harness.auth.resolveCookie();
+    await waitUntil(() => session.cookiesCalls === 1);
+    const logout = harness.auth.logout(true);
+
+    await expect(resolve).rejects.toThrow(AuthRequiredError);
+    await expect(logout).resolves.toEqual({ status: "logged_out" });
+    validation.resolve(true);
+    await Promise.resolve();
+    expect(events.indexOf("close:end")).toBeLessThan(events.indexOf("remove"));
+    expect(harness.auth.statusNow()).toMatchObject({ status: "missing", cookieNames: [] });
   });
 
-  // === real timeout ===
-  it("login worker times out after deadline", async () => {
-    const f = createFixture({ initialCookies: [] });
-    await f.auth.startLogin();
-    // Advance clock past 5000ms timeout
-    advanceClock(6000);
-    // Worker polls, checks abort (not aborted), checks deadline → timed_out
-    // Race the worker's next poll cycle
-    await new Promise(r => setTimeout(r, 50));
-    await f.auth.waitForTerminalState();
-    expect(f.auth.statusNow().status).toBe("timed_out");
+  it("shutdown drains headless validation and prevents late cache writes", async () => {
+    const events: string[] = [];
+    const validation = deferred<boolean>();
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ events, sessions: [session], validate: () => validation.promise });
+
+    const resolve = harness.auth.resolveCookie();
+    await waitUntil(() => session.cookiesCalls === 1);
+    await harness.auth.shutdown();
+    await expect(resolve).rejects.toThrow(AuthRequiredError);
+    validation.resolve(true);
+    await Promise.resolve();
+
+    expect(session.closeCalls).toBe(1);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "missing", authenticated: false, cookieNames: [],
+    });
   });
 
-  // === cancelled (closed window + cookie rejection) ===
-  it("closed window during poll sets cancelled", async () => {
-    const f = createFixture({ initialCookies: [] });
-    await f.auth.startLogin();
-    // Wait for worker to open the session
-    await new Promise(r => setTimeout(r, 10));
-    f.backend.sessions[0]._setClosed();
-    await new Promise(r => setTimeout(r, 50));
-    await f.auth.waitForTerminalState();
-    expect(f.auth.statusNow().status).toBe("cancelled");
+  it("invalidate during resolve prevents a stale cache write", async () => {
+    const events: string[] = [];
+    const validation = deferred<boolean>();
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ events, sessions: [session], validate: () => validation.promise });
+
+    const resolve = harness.auth.resolveCookie();
+    await waitUntil(() => session.cookiesCalls === 1);
+    harness.auth.invalidate();
+    validation.resolve(true);
+
+    await expect(resolve).rejects.toThrow(AuthRequiredError);
+    await waitUntil(() => harness.auth.statusNow().status === "auth_required");
+    expect(harness.auth.statusNow().cookieNames).toEqual([]);
+    expect(session.closeCalls).toBe(1);
   });
 
-  it("cookie poll failure re-checks closed and classifies cancelled", async () => {
-    const f = createFixture({ initialCookies: [] });
-    await f.auth.startLogin();
-    // Wait for worker to open the session
-    await new Promise(r => setTimeout(r, 10));
-    const sess = f.backend.sessions[0];
-    sess._failNextPoll(1);
-    sess._setClosed(); // closed before cookie read
-    await new Promise(r => setTimeout(r, 50));
-    await f.auth.waitForTerminalState();
-    expect(f.auth.statusNow().status).toBe("cancelled");
+  it("times out a delayed validator and ignores its late success", async () => {
+    const events: string[] = [];
+    const validation = deferred<boolean>();
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({
+      events, sessions: [session], validate: () => validation.promise, timeout: 20,
+    });
+
+    await harness.auth.startLogin();
+    await waitUntil(() => session.cookiesCalls === 1);
+    await harness.auth.waitForTerminalState();
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "timed_out", authenticated: false, cookieNames: [],
+    });
+    validation.resolve(true);
+    await Promise.resolve();
+    expect(harness.auth.statusNow().status).toBe("timed_out");
+    expect(session.closeCalls).toBe(1);
   });
 
-  // === status reprobe ===
-  it("status(true) probes from auth_required state", async () => {
-    const f = createFixture({ profileExists: false });
-    // resolveCookie sets auth_required
-    await expect(f.auth.resolveCookie()).rejects.toThrow(AuthRequiredError);
-    expect(f.auth.statusNow().status).toBe("auth_required");
-    // status(true) should re-probe even from auth_required
-    // (still fails since profile doesn't exist, error caught)
-    const snap = await f.auth.status(undefined, true);
-    expect(snap.status).toBe("auth_required");
+  it("uses the original deadline while waiting for the visible lifecycle mutex", async () => {
+    const events: string[] = [];
+    let now = 1000;
+    const visibleCookies = deferred<WikiCookie[]>();
+    const visible = new ControlledSession(events, () => visibleCookies.promise);
+    const unusedHeadless = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({
+      events,
+      sessions: [visible, unusedHeadless],
+      timeout: 1000,
+      now: () => now,
+    });
+
+    await harness.auth.startLogin();
+    await waitUntil(() => visible.cookiesCalls === 1);
+    const resolve = harness.auth.resolveCookie();
+    now = 3000;
+    visible.closeFromBrowser();
+    visibleCookies.reject(new Error("context closed"));
+
+    await harness.auth.waitForTerminalState();
+    await expect(resolve).rejects.toThrow(AuthRequiredError);
+    expect(harness.openCalls.map((call) => call.headless)).toEqual([false]);
+    expect(visible.closeCalls).toBe(1);
+    expect(unusedHeadless.closeCalls).toBe(0);
   });
 
-  // === close failure → failed ===
-  it("session close failure sets failed state", async () => {
-    const f = createFixture({ initialCookies: [
-      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
-    ], closeFails: true });
-    await expect(f.auth.resolveCookie()).rejects.toThrow("Authentication command failed");
-    expect(f.auth.statusNow().status).toBe("failed");
+  it("drains a late-open session before permitting another Profile context", async () => {
+    const events: string[] = [];
+    const lateOpen = deferred<ControlledSession>();
+    const lateSession = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const nextSession = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ timeout: 50 });
+    const backend = (harness.auth as unknown as {
+      _backend: { open: () => Promise<ControlledSession> };
+    })._backend;
+    let opens = 0;
+    backend.open = () => {
+      opens += 1;
+      events.push(`custom-open:${opens}`);
+      return opens === 1 ? lateOpen.promise : Promise.resolve(nextSession);
+    };
+
+    await expect(harness.auth.resolveCookie()).rejects.toThrow(AuthRequiredError);
+    expect(harness.auth.statusNow().status).toBe("timed_out");
+
+    const nextResolve = harness.auth.resolveCookie();
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    expect(opens).toBe(1);
+
+    lateOpen.resolve(lateSession);
+    await expect(nextResolve).resolves.toMatchObject({ cookieNames: ["JSESSIONID"] });
+    expect(lateSession.closeCalls).toBe(1);
+    expect(events.indexOf("close:end")).toBeLessThan(events.indexOf("custom-open:2"));
+    expect(nextSession.closeCalls).toBe(1);
   });
 
-  // === absent production profile logout ===
-  it("logout handles absent profile directory gracefully", async () => {
-    const f = createFixture({ removeFailsWith: new UnsafeProfileError("no marker") });
-    const r = await f.auth.logout(true);
-    expect(r).toEqual({ status: "logged_out" });
-    expect(f.auth.statusNow().status).toBe("missing");
+  it("classifies a rejected cookie read from a closed window as cancelled", async () => {
+    const events: string[] = [];
+    const cookies = deferred<WikiCookie[]>();
+    const session = new ControlledSession(events, () => cookies.promise);
+    const harness = createHarness({ events, sessions: [session] });
+
+    await harness.auth.startLogin();
+    await waitUntil(() => session.cookiesCalls === 1);
+    session.closeFromBrowser();
+    cookies.reject(new Error("context closed"));
+    await harness.auth.waitForTerminalState();
+
+    expect(harness.auth.statusNow().status).toBe("cancelled");
+    expect(session.closeCalls).toBe(1);
   });
 
-  // === safe unexpected removal failure ===
-  it("logout with unexpected removal failure returns safe error", async () => {
-    const f = createFixture({ removeFailsWith: new Error("ENOENT: no such file") });
-    await expect(f.auth.logout(true)).rejects.toThrow("Authentication command failed");
-    expect(f.auth.statusNow().status).toBe("failed");
+  it("blocks logout deletion when the exact login run cannot close", async () => {
+    const events: string[] = [];
+    const cookies = deferred<WikiCookie[]>();
+    const session = new ControlledSession(events, () => cookies.promise, {
+      closeError: new Error("private close detail"),
+    });
+    const harness = createHarness({ events, sessions: [session] });
+
+    await harness.auth.startLogin();
+    await waitUntil(() => session.cookiesCalls === 1);
+    await expect(harness.auth.logout(true)).rejects.toThrow(/^Authentication command failed\.$/);
+    expect(harness.removeCalls).toBe(0);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed", message: "Authentication command failed.",
+    });
+    await session.close();
   });
 
-  // === waitForTerminalState actually awaits ===
-  it("waitForTerminalState awaits the login worker completion", async () => {
-    const f = createFixture({ initialCookies: [
-      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
-    ]});
-    await f.auth.startLogin();
-    // Worker polls, finds cookies, validates, completes
-    await new Promise(r => setTimeout(r, 50));
-    await f.auth.waitForTerminalState();
-    // After terminal state, worker has finished
-    expect(["authenticated", "timed_out", "cancelled"]).toContain(f.auth.statusNow().status);
+  it("headless close failure overrides authentication with a safe failure", async () => {
+    const events: string[] = [];
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE], {
+      closeError: new Error("private close detail"),
+    });
+    const harness = createHarness({ events, sessions: [session] });
+
+    await expect(harness.auth.resolveCookie()).rejects.toThrow(/^Authentication command failed\.$/);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed", authenticated: false, cookieNames: [],
+      message: "Authentication command failed.",
+    });
+    await session.close();
   });
 
-  // === cache double-check inside mutex ===
-  it("resolveCookie double-checks cache inside mutex", async () => {
-    const f = createFixture({ initialCookies: [
-      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
-    ]});
-    // First resolve populates cache
-    const r1 = await f.auth.resolveCookie();
-    // Second resolve returns cache without opening browser
-    const beforeCalls = f.backend.openCalls;
-    const r2 = await f.auth.resolveCookie();
-    expect(f.backend.openCalls).toBe(beforeCalls); // no new open
-    expect(r2.cookie).toBe(r1.cookie);
+  it("does not delete the Profile after headless cleanup has failed", async () => {
+    const events: string[] = [];
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE], {
+      closeError: new Error("private close detail"),
+    });
+    const harness = createHarness({ events, sessions: [session] });
+
+    await expect(harness.auth.resolveCookie()).rejects.toThrow(/^Authentication command failed\.$/);
+    await expect(harness.auth.logout(true)).rejects.toThrow(/^Authentication command failed\.$/);
+    expect(harness.removeCalls).toBe(0);
+    expect(harness.auth.statusNow().status).toBe("failed");
+    await session.close();
   });
 
-  // === production zero-arg singleton ===
-  it("getManagedAuth constructs with empty deps and statusNow works", () => {
-    // Zero-arg construction: deps defaulted, statusNow returns safe snapshot
-    const auth = new ManagedBrowserAuth({});
-    expect(auth.statusNow().status).toBe("missing");
-    expect(auth.statusNow().authenticated).toBe(false);
+  it("does not overwrite login cleanup failure during shutdown", async () => {
+    const events: string[] = [];
+    const cookies = deferred<WikiCookie[]>();
+    const session = new ControlledSession(events, () => cookies.promise, {
+      closeError: new Error("private close detail"),
+    });
+    const harness = createHarness({ events, sessions: [session] });
+
+    await harness.auth.startLogin();
+    await waitUntil(() => session.cookiesCalls === 1);
+    await expect(harness.auth.shutdown()).rejects.toThrow(/^Authentication command failed\.$/);
+    expect(harness.auth.statusNow().status).toBe("failed");
+    await session.close();
   });
 
-  // === no unhandled rejection ===
-  it("worker errors do not cause unhandled rejections", async () => {
-    const f = createFixture({ backendOpenFails: new AuthDependencyError("no chrome") });
-    const snap = await f.auth.startLogin();
-    // Worker will fail — the rejection is handled internally
-    await new Promise(r => setTimeout(r, 50));
-    expect(f.auth.statusNow().status).toBe("dependency_missing");
+  it("keeps the tracked login Promise rejecting on close failure", async () => {
+    const events: string[] = [];
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE], {
+      closeError: new Error("private close detail"),
+    });
+    const harness = createHarness({ events, sessions: [session] });
+
+    await harness.auth.startLogin();
+    await expect(harness.auth.waitForTerminalState()).rejects.toThrow(
+      /^Authentication command failed\.$/
+    );
+    expect(harness.auth.statusNow().status).toBe("failed");
+    await session.close();
+  });
+});
+
+describe("ManagedBrowserAuth state and safety", () => {
+  it("fails safely for an unowned Profile removal", async () => {
+    const harness = createHarness({ removeError: new UnsafeProfileError("private path") });
+    await expect(harness.auth.logout(true)).rejects.toThrow(/^Authentication command failed\.$/);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed", message: "Authentication command failed.",
+    });
   });
 
-  // === mismatched session returns independent literal ===
-  it("mismatched sessionId returns independent missing snapshot", async () => {
-    const f = createFixture();
-    await f.auth.startLogin(); // sets _sessionId
-    const snap = await f.auth.status("wrong-id");
-    expect(snap.status).toBe("missing");
-    expect(snap.authenticated).toBe(false);
-    expect(snap.cookieNames).toEqual([]);
-    expect(snap.sessionId).toBe("wrong-id");
-    // No inherited message from the auth state
-    expect(snap.message).toBeUndefined();
+  it("maps an unexpected removal error to only the generic safe failure", async () => {
+    const harness = createHarness({
+      removeError: new Error("ENOENT /private/secret-profile"),
+    });
+    await expect(harness.auth.logout(true)).rejects.toThrow(/^Authentication command failed\.$/);
+    expect(harness.auth.statusNow()).toMatchObject({
+      status: "failed", message: "Authentication command failed.",
+    });
   });
 
-  // === auth guidance text ===
-  it("auth guidance references confluence-wiki-mcp, not lanhu", async () => {
-    const f = createFixture({ profileExists: false });
-    await expect(f.auth.resolveCookie()).rejects.toThrow("confluence-wiki-mcp auth login");
+  it("ignores only ProfileNotFoundError during confirmed logout", async () => {
+    const harness = createHarness({ removeError: new ProfileNotFoundError("missing") });
+    await expect(harness.auth.logout(true)).resolves.toEqual({ status: "logged_out" });
+    expect(harness.auth.statusNow().status).toBe("missing");
   });
 
-  // === validation retry ===
-  it("worker retries after first validation failure then succeeds", async () => {
-    const f = createFixture({ initialCookies: [
-      { name: "JSESSIONID", value: "a", domain: "wiki.imgo.tv" },
-    ], validatorValid: false });
-    await f.auth.startLogin();
-    // First poll: validator returns false, continues polling
-    // Add valid cookie, make validator return true
-    f.validator.setValid(true);
-    await new Promise(r => setTimeout(r, 50));
-    await f.auth.waitForTerminalState();
-    expect(f.auth.statusNow().status).toBe("authenticated");
-    expect(f.validator.calls.length).toBeGreaterThanOrEqual(1);
+  it("reprobes from auth_required to authenticated without an active run", async () => {
+    const events: string[] = [];
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ events, sessions: [session], profilePresent: false });
+    await expect(harness.auth.resolveCookie()).rejects.toThrow(AuthRequiredError);
+    harness.profilePresent = true;
+
+    expect(await harness.auth.status(undefined, true)).toMatchObject({
+      status: "authenticated", authenticated: true, cookieNames: ["JSESSIONID"],
+    });
   });
 
-  // === cancellation interrupts sleep ===
-  it("shutdown aborts sleep during worker poll", async () => {
-    const f = createFixture({ initialCookies: [] });
-    await f.auth.startLogin();
-    await f.auth.shutdown();
-    // sleep should have been aborted
-    // Our fake sets sleepAborted when signal is already aborted at call time
-    expect(f.auth.statusNow().status).toBe("missing");
+  it("waitForTerminalState stays pending until its validation gate releases", async () => {
+    const events: string[] = [];
+    const validation = deferred<boolean>();
+    const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ events, sessions: [session], validate: () => validation.promise });
+    await harness.auth.startLogin();
+    await waitUntil(() => session.cookiesCalls === 1);
+
+    let settled = false;
+    const terminal = harness.auth.waitForTerminalState().then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    validation.resolve(true);
+    await terminal;
+    expect(harness.auth.statusNow().status).toBe("authenticated");
+    expect(session.closeCalls).toBe(1);
+  });
+
+  it("keeps login starts idempotent while the exact run is active", async () => {
+    const events: string[] = [];
+    const cookies = deferred<WikiCookie[]>();
+    const session = new ControlledSession(events, () => cookies.promise);
+    const harness = createHarness({ events, sessions: [session] });
+    const first = await harness.auth.startLogin();
+    const second = await harness.auth.startLogin();
+    expect(second.sessionId).toBe(first.sessionId);
+    await waitUntil(() => session.cookiesCalls === 1);
+    expect(harness.openCalls).toHaveLength(1);
+    session.closeFromBrowser();
+    cookies.reject(new Error("closed"));
+    await harness.auth.waitForTerminalState();
+  });
+
+  it("returns the exact independent literal for a mismatched session", async () => {
+    const events: string[] = [];
+    const cookies = deferred<WikiCookie[]>();
+    const session = new ControlledSession(events, () => cookies.promise);
+    const harness = createHarness({ events, sessions: [session] });
+    await harness.auth.startLogin();
+    expect(await harness.auth.status("different-session")).toEqual({
+      status: "missing", authenticated: false, source: "missing",
+      cookieNames: [], sessionId: "different-session",
+    });
+    await harness.auth.shutdown();
+  });
+
+  it("uses the correct Wiki login guidance", async () => {
+    const harness = createHarness({ profilePresent: false });
+    await expect(harness.auth.resolveCookie()).rejects.toThrow("confluence-wiki-mcp auth login");
+  });
+
+  it.each([
+    [new AuthDependencyError("private dependency detail"), "dependency_missing"],
+    [new AuthProfileLockedError("private lock detail"), "profile_locked"],
+  ])("maps a known browser error safely", async (browserError, status) => {
+    const harness = createHarness();
+    const backend = (harness.auth as unknown as {
+      _backend: { open: () => Promise<never> };
+    })._backend;
+    backend.open = async () => { throw browserError; };
+    await expect(harness.auth.resolveCookie()).rejects.toBeInstanceOf(browserError.constructor);
+    expect(harness.auth.statusNow().status).toBe(status);
+  });
+
+  it("reports unsupported platforms without opening a browser", async () => {
+    const harness = createHarness({ system: "Linux" });
+    expect((await harness.auth.startLogin()).status).toBe("unsupported_platform");
+    await expect(harness.auth.resolveCookie()).rejects.toThrow(UnsupportedPlatformError);
+    expect(harness.openCalls).toHaveLength(0);
+  });
+});
+
+describe("ManagedBrowserAuth production defaults", () => {
+  it("constructs a complete zero-argument production object", () => {
+    const auth = new ManagedBrowserAuth();
+    const dependencies = auth as unknown as {
+      _backend: unknown; _validator: unknown; _profileDir: string;
+      _system: string; _uuid: () => string;
+    };
+    expect(dependencies._backend).toBeInstanceOf(PlaywrightBrowserBackend);
+    expect(dependencies._validator).toBeInstanceOf(HttpSessionValidator);
+    expect(dependencies._profileDir).toBe(defaultProfileDir());
+    expect(dependencies._profileDir).not.toBe("");
+    expect(dependencies._system).toBe(osType());
+    expect(dependencies._uuid()).toMatch(/^[0-9a-f]{8}-[0-9a-f-]{27}$/i);
+  });
+
+  it("creates a usable singleton on the first zero-argument call", () => {
+    const first = getManagedAuth();
+    expect(getManagedAuth()).toBe(first);
+    expect(first.statusNow()).toMatchObject({
+      status: "missing", authenticated: false, cookieNames: [],
+    });
+  });
+});
+
+describe("abortableSleep", () => {
+  it("rejects immediately for an already-aborted signal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const timerSpy = vi.spyOn(globalThis, "setTimeout");
+    await expect(abortableSleep(60_000, controller.signal)).rejects.toThrow();
+    expect(timerSpy).not.toHaveBeenCalled();
+    timerSpy.mockRestore();
+  });
+
+  it("removes its abort listener after timer success", async () => {
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    await abortableSleep(1, controller.signal);
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    removeSpy.mockRestore();
+  });
+
+  it("clears its timer and listener when aborted", async () => {
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+    const sleep = abortableSleep(60_000, controller.signal);
+    controller.abort();
+    await expect(sleep).rejects.toThrow();
+    expect(clearSpy).toHaveBeenCalled();
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    removeSpy.mockRestore();
+    clearSpy.mockRestore();
   });
 });

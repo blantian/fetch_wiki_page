@@ -53,6 +53,14 @@ export class UnsafeProfileError extends Error {
   }
 }
 
+/** The only safe-to-ignore Profile removal error: the directory is absent. */
+export class ProfileNotFoundError extends UnsafeProfileError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProfileNotFoundError";
+  }
+}
+
 /** 非 macOS 平台运行时抛出的错误。 */
 export class UnsupportedPlatformError extends Error {
   constructor(message: string) {

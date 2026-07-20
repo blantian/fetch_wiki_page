@@ -20,7 +20,7 @@ export interface BrowserSession {
 export interface BrowserBackend {
   open(
     profileDir: string,
-    options: { headless: boolean }
+    options: { headless: boolean; timeoutMs?: number }
   ): Promise<BrowserSession>;
 }
 
@@ -50,7 +50,7 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
 
   async open(
     profileDir: string,
-    options: { headless: boolean }
+    options: { headless: boolean; timeoutMs?: number }
   ): Promise<BrowserSession> {
     // 工厂/导入失败一律映射为 AuthDependencyError
     let pw: any;
@@ -69,6 +69,7 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
       context = await pw.chromium.launchPersistentContext(profileDir, {
         channel: "chrome",
         headless: options.headless,
+        ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
       });
     } catch (e: any) {
       const msg: string = e?.message?.toLowerCase() ?? "";

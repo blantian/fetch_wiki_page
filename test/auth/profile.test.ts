@@ -11,6 +11,7 @@ import {
   removeOwnedProfile
 } from "../../src/auth/profile.js";
 import {
+  ProfileNotFoundError,
   UnsafeProfileError,
   UnsupportedPlatformError
 } from "../../src/auth/models.js";
@@ -135,9 +136,9 @@ describe("removeOwnedProfile", () => {
     await expect(lstat(profile)).rejects.toThrow();
   });
 
-  it("normalizes missing directory to UnsafeProfileError (no raw ENOENT)", async () => {
+  it("throws ProfileNotFoundError only for a missing profile directory", async () => {
     await expect(removeOwnedProfile("/tmp/does-not-exist-wiki-profile-99999")).rejects.toThrow(
-      UnsafeProfileError
+      ProfileNotFoundError
     );
   });
 
@@ -147,7 +148,13 @@ describe("removeOwnedProfile", () => {
     await ensureOwnedProfile(plain);
     // Tamper: remove the marker so it's no longer owned
     await rm(join(plain, PROFILE_MARKER));
-    await expect(removeOwnedProfile(plain)).rejects.toThrow(UnsafeProfileError);
+    try {
+      await removeOwnedProfile(plain);
+      throw new Error("expected removal to fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(UnsafeProfileError);
+      expect(error).not.toBeInstanceOf(ProfileNotFoundError);
+    }
     // Clean up the unmarked dir ourselves
     await rm(plain, { recursive: true, force: true });
   });

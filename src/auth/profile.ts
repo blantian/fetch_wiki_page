@@ -6,7 +6,11 @@
 import { chmod, lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, type } from "node:os";
 import { join } from "node:path";
-import { UnsafeProfileError, UnsupportedPlatformError } from "./models.js";
+import {
+  ProfileNotFoundError,
+  UnsafeProfileError,
+  UnsupportedPlatformError,
+} from "./models.js";
 
 /** 合法的 Wiki Cookie 域名白名单。 */
 const WIKI_DOMAINS = new Set(["wiki.imgo.tv", ".wiki.imgo.tv"]);
@@ -37,6 +41,17 @@ export function defaultProfileDir(system?: string, home?: string): string {
     "confluence-wiki-mcp",
     "browser-profile"
   );
+}
+
+/** Returns false only when the Profile path is absent; other I/O errors surface. */
+export async function profileExists(profileDir: string): Promise<boolean> {
+  try {
+    await lstat(profileDir);
+    return true;
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 /**
@@ -132,9 +147,9 @@ export async function removeOwnedProfile(profileDir: string): Promise<void> {
   try {
     stat = await lstat(profileDir);
   } catch (e: any) {
-    // 缺失目录归一化为 UnsafeProfileError——避免原始 ENOENT 泄露路径
+    // Only absence has a distinct type that logout may safely ignore.
     if (e?.code === "ENOENT") {
-      throw new UnsafeProfileError(
+      throw new ProfileNotFoundError(
         `Profile directory does not exist: ${profileDir}`
       );
     }

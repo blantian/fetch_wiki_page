@@ -4,6 +4,7 @@ export {
   AuthDependencyError,
   AuthProfileLockedError,
   AuthRequiredError,
+  ProfileNotFoundError,
   UnsafeProfileError,
   UnsupportedPlatformError,
   type AuthResolver,
@@ -18,6 +19,7 @@ export {
   ensureOwnedProfile,
   filterWikiCookies,
   formatCookieHeader,
+  profileExists,
   removeOwnedProfile,
 } from "./profile.js";
 

@@ -68,6 +68,17 @@ describe("PlaywrightBrowserBackend", () => {
     await session.close();
   });
 
+  it("passes the manager's remaining timeout to persistent-context launch", async () => {
+    const fake = createFakePlaywright();
+    const backend = new PlaywrightBrowserBackend(() => fake.playwright);
+    const session = await backend.open("/tmp/profile", {
+      headless: true,
+      timeoutMs: 4321,
+    });
+    expect(fake.launchOptions).toMatchObject({ timeout: 4321 });
+    await session.close();
+  });
+
   it("provides cookie access through the session", async () => {
     const fake = createFakePlaywright();
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
