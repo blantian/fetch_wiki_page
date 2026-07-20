@@ -3,3 +3,6 @@ dist/
 .env
 *.log
 .worktrees/
+.ccb/
+.claude/
+.superpowers/
