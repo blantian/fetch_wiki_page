@@ -60,3 +60,19 @@ export class UnsupportedPlatformError extends Error {
     this.name = "UnsupportedPlatformError";
   }
 }
+
+/** 所需可选依赖缺失时抛出的错误，附带安装指引。 */
+export class AuthDependencyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthDependencyError";
+  }
+}
+
+/** 托管浏览器 Profile 被其他进程锁定时抛出的错误。 */
+export class AuthProfileLockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthProfileLockedError";
+  }
+}

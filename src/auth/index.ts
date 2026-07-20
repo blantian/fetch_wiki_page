@@ -1,6 +1,8 @@
 /** 托管浏览器认证：模型、错误与 Profile 操作。 */
 
 export {
+  AuthDependencyError,
+  AuthProfileLockedError,
   UnsafeProfileError,
   UnsupportedPlatformError,
   type AuthResolver,
