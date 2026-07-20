@@ -67,4 +67,12 @@ describe("published product contract", () => {
     expect(license).toContain("Copyright (c) 2026 buluesky");
     expect(gitignore).toEqual(expect.arrayContaining([".ccb/", ".claude/", ".superpowers/"]));
   });
+
+  test("vitest config scopes test discovery to project test tree only", () => {
+    const config = readFileSync("vitest.config.ts", "utf8");
+    // fail-closed: must use include (whitelist), not rely on exclude alone
+    expect(config).toMatch(/include:\s*\[/);
+    // exact project test tree pattern
+    expect(config).toMatch(/test\/\*\*\/\*\.test\.ts/);
+  });
 });

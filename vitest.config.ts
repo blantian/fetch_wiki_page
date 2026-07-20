@@ -5,6 +5,7 @@ export default defineConfig({
     host: "127.0.0.1"
   },
   test: {
-    environment: "node"
-  }
+    environment: "node",
+    include: ["test/**/*.test.ts"],
+  },
 });
