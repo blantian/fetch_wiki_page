@@ -11,7 +11,7 @@
 - 获取页面附件、评论、引用和资源列表
 - 聚合获取完整需求证据包（上下文、评论、引用、资产）
 - 托管 Chrome Profile 自动登录，无需手动复制 Cookie
-- 仅向 `https://wiki.imgo.tv` 精确源发送 HTTPS 请求（含重定向）；凭据值永不进入日志、错误信息、状态或 MCP 响应
+- Cookie 凭据值仅作为 HTTPS Cookie 请求头附加到精确源 `https://wiki.imgo.tv`（含同源重定向），永不进入日志、错误信息、认证状态/快照或 MCP 响应
 
 ## 系统要求
 
@@ -86,11 +86,11 @@ confluence-wiki-mcp auth logout --confirm
 - 401/403 响应会自动标记认证失效，提示运行 `confluence-wiki-mcp auth login`。
 - 托管 Chrome Profile 仅存在于本地 `~/Library/Application Support/confluence-wiki-mcp/browser-profile`；认证凭据从不通过 MCP 网络传输。
 
-## 认证状态
+## 常见错误
 
 | 状态 | 说明 | 处理 |
 |---|---|---|
-| `missing` | 尚未执行认证，Profile 不存在 | 运行 `confluence-wiki-mcp auth login` |
+| `missing` | 尚未确认认证状态；Profile 可能未探测或不存在 | 运行 `confluence-wiki-mcp auth login` |
 | `pending` | 登录窗口已打开，等待用户完成认证 | 在浏览器中完成登录 |
 | `authenticated` | 认证有效，Cookie 已就绪 | 无需操作 |
 | `auth_required` | 凭据无效或过期 | 运行 `confluence-wiki-mcp auth login` |

@@ -10,7 +10,7 @@ const EXPECTED_HEADINGS = [
   "MCP 配置",
   "工具",
   "使用规范",
-  "认证状态",
+  "常见错误",
   "开发验证",
   "许可证",
 ] as const;
@@ -93,9 +93,9 @@ function parseToolTable(text: string): string[] {
   return tools;
 }
 
-/** Parse the auth state table (## 认证状态 section). Returns first-column state names in order. */
+/** Parse the auth state table (## 常见错误 section). Returns first-column state names in order. */
 function parseStateTable(text: string): string[] {
-  const start = text.indexOf("## 认证状态");
+  const start = text.indexOf("## 常见错误");
   const end = text.indexOf("## ", start + 4);
   const section = text.slice(start, end === -1 ? undefined : end);
   const lines = section.split(/\r?\n/);
@@ -192,10 +192,14 @@ describe("README contract", () => {
   });
 
   test("documents exact security guarantees", () => {
-    // Credential values never in logs/errors/status/MCP responses.
-    expect(readmeText).toMatch(/凭据值永不进入日志.*错误信息.*状态.*MCP 响应/);
-    // Not transported in MCP responses.
-    expect(readmeText).toMatch(/认证凭据从不通过 MCP 网络传输/);
+    // Positive Cookie-header contract: credentials attached only as HTTPS Cookie
+    // header to exact origin, never in logs/errors/status/MCP responses.
+    expect(readmeText).toMatch(/Cookie.*请求头/);
+    expect(readmeText).toMatch(/https:\/\/wiki\.imgo\.tv/);
+    expect(readmeText).toMatch(/同源重定向/);
+    expect(readmeText).toMatch(/永不进入日志.*错误.*认证状态.*快照.*MCP 响应/);
+    // Not transported through MCP.
+    expect(readmeText).toMatch(/不通过 MCP.*传输/);
     // Exact origin only (requests + redirects).
     expect(readmeText).toMatch(/所有请求.*含重定向.*仅允许.*https:\/\/wiki\.imgo\.tv.*精确源/);
     // Health check does not access network.
@@ -208,6 +212,34 @@ describe("README contract", () => {
     expect(readmeText).not.toMatch(/凭据永不离开本地/);
     // Forbid subdomain-request language (.wiki.imgo.tv as request target).
     expect(readmeText).not.toMatch(/\.wiki\.imgo\.tv/);
+  });
+
+  test("missing state means unconfirmed, not absent Profile", () => {
+    // Parse the missing row from the state table.
+    const start = readmeText.indexOf("## 常见错误");
+    const end = readmeText.indexOf("## ", start + 4);
+    const section = readmeText.slice(start, end === -1 ? undefined : end);
+    const lines = section.split(/\r?\n/);
+    const missingRow = lines.find(
+      (l) => l.includes("`missing`"),
+    );
+    expect(missingRow).toBeDefined();
+
+    // MUST assert: no currently confirmed auth/cache state.
+    expect(missingRow).toMatch(/未.*确认|无.*确认|尚未.*确认/);
+    // MUST assert: Profile may be unprobed or absent — NOT assert absent.
+    expect(missingRow).toMatch(/可能/);
+    // FORBID: "Profile 不存在" as a standalone assertion.
+    expect(missingRow).not.toMatch(/Profile 不存在/);
+    // FORBID: absolute "不存在" claim about Profile without qualification.
+    // Allow only if qualified with uncertainty ("可能").
+    const afterMissing = section.slice(section.indexOf("`missing`"));
+    const nextRowEnd = afterMissing.indexOf("\n", afterMissing.indexOf("\n") + 1);
+    const missingSection = afterMissing.slice(0, nextRowEnd > 0 ? nextRowEnd : undefined);
+    // "不存在" is only allowed when preceded by "可能" within the same cell.
+    if (/不存在/.test(missingSection)) {
+      expect(missingSection).toMatch(/可能.*不存在/);
+    }
   });
 
   test("has no legacy cookie or manual credential guidance", () => {
@@ -401,7 +433,7 @@ function makeReadmeWithStateTable(stateNames: readonly string[]): string {
   const rows = stateNames.map((s) => `| \`${s}\` | desc | action |`).join("\n");
   return [
     "# README",
-    "## 认证状态",
+    "## 常见错误",
     "| 状态 | 说明 | 处理 |",
     "|---|---|---|",
     rows,
