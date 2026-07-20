@@ -19,7 +19,7 @@ type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
 /** 会话验证协议：验证 Cookie 头是否代表有效会话。 */
 export interface SessionValidator {
-  validate(cookieHeader: string): Promise<boolean>;
+  validate(cookieHeader: string, signal?: AbortSignal): Promise<boolean>;
 }
 
 /**
@@ -43,28 +43,28 @@ export class HttpSessionValidator implements SessionValidator {
     this.maxRedirects = maxRedirects;
   }
 
-  async validate(cookieHeader: string): Promise<boolean> {
-    // 单一 AbortController 跨越整个验证流程（请求 + 重定向）
+  async validate(cookieHeader: string, externalSignal?: AbortSignal): Promise<boolean> {
     const controller = new AbortController();
-    let deadlineId: ReturnType<typeof setTimeout> | undefined;
+    const onExternalAbort = (): void => { controller.abort(); };
+    if (externalSignal?.aborted) controller.abort();
+    else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    const deadlineId = setTimeout(() => { controller.abort(); }, this.timeoutMs);
 
     try {
-      const result = await Promise.race([
-        this.makeRequest(WIKI_USER_ENDPOINT, cookieHeader, 0, controller.signal)
-          .then((r) => this.isValidResponse(r)),
-        new Promise<boolean>((_, reject) => {
-          deadlineId = setTimeout(() => {
-            controller.abort();
-            reject(new Error("Validation timed out"));
-          }, this.timeoutMs);
-        }),
-      ]);
-      return result;
+      const response = await this.makeRequest(
+        WIKI_USER_ENDPOINT,
+        cookieHeader,
+        0,
+        controller.signal
+      );
+      return await this.isValidResponse(response);
     } catch {
       return false;
     } finally {
-      if (deadlineId !== undefined) clearTimeout(deadlineId);
-      controller.abort(); // 清理——确保信号处于 aborted 状态
+      clearTimeout(deadlineId);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      controller.abort();
     }
   }
 

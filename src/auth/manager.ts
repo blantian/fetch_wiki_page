@@ -33,10 +33,20 @@ interface LoginRun {
   promise: Promise<void>;
 }
 
+type Settled<T> =
+  | { status: "fulfilled"; value: T }
+  | { status: "rejected"; reason: unknown };
+
+interface InterruptHooks<T> {
+  onInterrupt?: () => Promise<void>;
+  onDrained?: (result: Settled<T>) => Promise<void>;
+}
+
 export interface ManagedAuthDeps {
   backend?: BrowserBackend;
   validator?: SessionValidator;
   profileDir?: string;
+  defaultProfileDir?: () => string;
   timeout?: number;
   pollInterval?: number;
   system?: string;
@@ -110,7 +120,8 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
 export class ManagedBrowserAuth {
   private readonly _backend: BrowserBackend;
   private readonly _validator: SessionValidator;
-  private readonly _profileDir: string;
+  private _profileDir: string | undefined;
+  private readonly _defaultProfileDir: () => string;
   private readonly _timeout: number;
   private readonly _pollInterval: number;
   private readonly _system: string;
@@ -120,9 +131,9 @@ export class ManagedBrowserAuth {
   private readonly _profileExists: (dir: string) => Promise<boolean>;
   private readonly _ensureOwnedProfile: (dir: string) => Promise<void>;
   private readonly _removeOwnedProfile: (dir: string) => Promise<void>;
+  private readonly _lifecycleMutex = new AsyncMutex();
   private readonly _browserMutex = new AsyncMutex();
   private readonly _resolveControllers = new Set<AbortController>();
-  private _lateOpenDrain: Promise<void> = Promise.resolve();
   private _cleanupFailed = false;
 
   private _state: AuthState = "missing";
@@ -138,9 +149,8 @@ export class ManagedBrowserAuth {
     this._system = deps.system ?? osType();
     this._backend = deps.backend ?? new PlaywrightBrowserBackend();
     this._validator = deps.validator ?? new HttpSessionValidator();
-    this._profileDir = deps.profileDir ?? (
-      deps.system === undefined ? defaultProfileDir() : defaultProfileDir(this._system)
-    );
+    this._profileDir = deps.profileDir;
+    this._defaultProfileDir = deps.defaultProfileDir ?? defaultProfileDir;
     this._timeout = deps.timeout ?? DEFAULT_TIMEOUT;
     this._pollInterval = deps.pollInterval ?? DEFAULT_POLL_INTERVAL;
     this._now = deps.now ?? Date.now;
@@ -177,38 +187,39 @@ export class ManagedBrowserAuth {
   }
 
   async startLogin(): Promise<AuthSnapshot> {
-    if (!this._isDarwin()) return this._snapshot();
-    if (this._activeRun) return this._snapshot();
+    return this._lifecycleMutex.run(async () => {
+      if (!this._isDarwin()) return this._snapshot();
+      if (this._activeRun) return this._snapshot();
 
-    const token = this._uuid();
-    const epoch = this._credentialEpoch;
-    const deadline = this._now() + this._timeout;
-    const controller = new AbortController();
-    this._sessionId = token;
-    this._state = "pending";
-    this._message = undefined;
+      const profileDir = this._getProfileDir();
+      const token = this._uuid();
+      const epoch = this._credentialEpoch;
+      const deadline = this._now() + this._timeout;
+      const controller = new AbortController();
+      this._sessionId = token;
+      this._state = "pending";
+      this._message = undefined;
 
-    const promise = Promise.resolve().then(() =>
-      this._loginWorker(token, epoch, deadline, controller)
-    );
-    const run: LoginRun = { token, controller, promise };
-    this._activeRun = run;
+      const promise = Promise.resolve().then(() =>
+        this._loginWorker(profileDir, token, epoch, deadline, controller)
+      );
+      const run: LoginRun = { token, controller, promise };
+      this._activeRun = run;
 
-    const finalize = (): void => {
-      if (this._activeRun?.token === token) this._activeRun = null;
-    };
-    void promise.then(finalize, finalize);
-    void promise.catch(() => {
-      // The exact rejecting Promise remains stored; this only prevents an
-      // unhandled-rejection process warning when no caller awaits it.
+      const finalize = (): void => {
+        if (this._activeRun?.token === token) this._activeRun = null;
+      };
+      void promise.then(finalize, finalize);
+      void promise.catch(() => {
+        // Keep the exact rejecting Promise while preventing process warnings.
+      });
+      return this._snapshot();
     });
-
-    return this._snapshot();
   }
 
   async resolveCookie(): Promise<CookieInfo> {
     if (!this._isDarwin()) throw new UnsupportedPlatformError(MSG_UNSUPPORTED);
-
+    const profileDir = this._getProfileDir();
     const epoch = this._credentialEpoch;
     const deadline = this._now() + this._timeout;
     const controller = new AbortController();
@@ -220,31 +231,32 @@ export class ManagedBrowserAuth {
       if (cached) return cached;
 
       return await this._browserMutex.run(async () => {
-        await this._drainLateOpen();
         this._assertCurrent(epoch, deadline, controller.signal);
         if (this._cleanupFailed) throw new CleanupFailedError();
         const insideCache = this._cachedCookie(epoch);
         if (insideCache) return insideCache;
 
-        const exists = await this._profileExists(this._profileDir);
+        const exists = await this._profileExists(profileDir);
         this._assertCurrent(epoch, deadline, controller.signal);
         if (!exists) {
           this._setStateIfCurrent(epoch, "auth_required");
           throw new AuthRequiredError(MSG_AUTH_REQUIRED);
         }
 
-        await this._ensureOwnedProfile(this._profileDir);
+        await this._ensureOwnedProfile(profileDir);
         this._assertCurrent(epoch, deadline, controller.signal);
 
         let session: BrowserSession | undefined;
         let header = "";
         let names: string[] = [];
         try {
-          session = await this._openWithinDeadline(true, epoch, deadline, controller.signal);
+          session = await this._openWithinDeadline(
+            profileDir, true, epoch, deadline, controller
+          );
           this._assertCurrent(epoch, deadline, controller.signal);
 
-          const rawCookies = await this._withinDeadline(
-            session.cookies(), deadline, controller.signal
+          const rawCookies = await this._readCookiesWithinDeadline(
+            session, epoch, deadline, controller
           );
           this._assertCurrent(epoch, deadline, controller.signal);
           const allowed = filterWikiCookies(rawCookies);
@@ -254,8 +266,10 @@ export class ManagedBrowserAuth {
           }
 
           header = formatCookieHeader(allowed);
-          const valid = await this._withinDeadline(
-            this._validator.validate(header), deadline, controller.signal
+          const valid = await this._awaitDrained(
+            this._validator.validate(header, controller.signal),
+            deadline,
+            controller
           );
           this._assertCurrent(epoch, deadline, controller.signal);
           if (!valid) {
@@ -271,7 +285,9 @@ export class ManagedBrowserAuth {
               this._setCleanupFailure(epoch);
               throw new CleanupFailedError();
             }
-            this._assertCurrent(epoch, deadline, controller.signal);
+            if (!controller.signal.aborted) {
+              this._assertCurrent(epoch, deadline, controller.signal);
+            }
           }
         }
 
@@ -293,6 +309,7 @@ export class ManagedBrowserAuth {
   invalidate(): void {
     const run = this._activeRun;
     const epoch = this._advanceCredentialEpoch();
+    this._clearCache();
     this._state = "auth_required";
     this._message = undefined;
     if (run) {
@@ -301,7 +318,6 @@ export class ManagedBrowserAuth {
       });
     }
     void this._browserMutex.run(async () => {
-      await this._drainLateOpen();
       if (this._cleanupFailed) throw new CleanupFailedError();
       this._clearCache();
     }).catch(() => {
@@ -312,40 +328,46 @@ export class ManagedBrowserAuth {
   async logout(confirm = false): Promise<{ status: string; message?: string }> {
     if (!confirm) return { status: "confirmation_required", message: MSG_CONFIRM };
 
-    const epoch = this._advanceCredentialEpoch();
-    const run = this._activeRun;
-    run?.controller.abort();
-    if (run) {
-      try {
-        await run.promise;
-      } catch {
-        this._setFailed();
-        throw new Error(MSG_FAILURE);
-      }
-    }
-
-    return this._browserMutex.run(async () => {
-      await this._drainLateOpen();
-      if (this._cleanupFailed) {
-        this._setFailed();
-        throw new Error(MSG_FAILURE);
-      }
-      this._clearCache();
-      try {
-        await this._removeOwnedProfile(this._profileDir);
-      } catch (error) {
-        if (!(error instanceof ProfileNotFoundError)) {
-          if (epoch === this._credentialEpoch) this._setFailed();
+    return this._lifecycleMutex.run(async () => {
+      const epoch = this._advanceCredentialEpoch();
+      const run = this._activeRun;
+      run?.controller.abort();
+      if (run) {
+        try {
+          await run.promise;
+        } catch {
+          this._setFailed();
           throw new Error(MSG_FAILURE);
         }
       }
 
-      if (epoch === this._credentialEpoch) {
-        this._state = "missing";
-        this._sessionId = undefined;
-        this._message = undefined;
-      }
-      return { status: "logged_out" };
+      return this._browserMutex.run(async () => {
+        if (this._cleanupFailed) {
+          this._setFailed();
+          throw new Error(MSG_FAILURE);
+        }
+        this._clearCache();
+        const profileDir = this._profileDir ?? (
+          this._system === "Darwin" ? this._getProfileDir() : undefined
+        );
+        if (profileDir !== undefined) {
+          try {
+            await this._removeOwnedProfile(profileDir);
+          } catch (error) {
+            if (!(error instanceof ProfileNotFoundError)) {
+              if (epoch === this._credentialEpoch) this._setFailed();
+              throw new Error(MSG_FAILURE);
+            }
+          }
+        }
+
+        if (epoch === this._credentialEpoch) {
+          this._state = "missing";
+          this._sessionId = undefined;
+          this._message = undefined;
+        }
+        return { status: "logged_out" };
+      });
     });
   }
 
@@ -355,34 +377,36 @@ export class ManagedBrowserAuth {
   }
 
   async shutdown(): Promise<void> {
-    const epoch = this._advanceCredentialEpoch();
-    const run = this._activeRun;
-    run?.controller.abort();
-    if (run) {
-      try {
-        await run.promise;
-      } catch {
-        this._setFailed();
-        throw new Error(MSG_FAILURE);
+    await this._lifecycleMutex.run(async () => {
+      const epoch = this._advanceCredentialEpoch();
+      const run = this._activeRun;
+      run?.controller.abort();
+      if (run) {
+        try {
+          await run.promise;
+        } catch {
+          this._setFailed();
+          throw new Error(MSG_FAILURE);
+        }
       }
-    }
 
-    await this._browserMutex.run(async () => {
-      await this._drainLateOpen();
-      if (this._cleanupFailed) {
-        this._setFailed();
-        throw new Error(MSG_FAILURE);
-      }
-      this._clearCache();
-      if (epoch === this._credentialEpoch) {
-        this._state = "missing";
-        this._sessionId = undefined;
-        this._message = undefined;
-      }
+      await this._browserMutex.run(async () => {
+        if (this._cleanupFailed) {
+          this._setFailed();
+          throw new Error(MSG_FAILURE);
+        }
+        this._clearCache();
+        if (epoch === this._credentialEpoch) {
+          this._state = "missing";
+          this._sessionId = undefined;
+          this._message = undefined;
+        }
+      });
     });
   }
 
   private async _loginWorker(
+    profileDir: string,
     token: string,
     epoch: number,
     deadline: number,
@@ -390,16 +414,17 @@ export class ManagedBrowserAuth {
   ): Promise<void> {
     try {
       await this._browserMutex.run(async () => {
-        await this._drainLateOpen();
         this._assertLoginCurrent(token, epoch, deadline, controller.signal);
         if (this._cleanupFailed) throw new CleanupFailedError();
-        await this._ensureOwnedProfile(this._profileDir);
+        await this._ensureOwnedProfile(profileDir);
         this._assertLoginCurrent(token, epoch, deadline, controller.signal);
 
         let session: BrowserSession | undefined;
         let authenticated: { header: string; names: string[] } | undefined;
         try {
-          session = await this._openWithinDeadline(false, epoch, deadline, controller.signal);
+          session = await this._openWithinDeadline(
+            profileDir, false, epoch, deadline, controller
+          );
           this._assertLoginCurrent(token, epoch, deadline, controller.signal);
 
           while (!authenticated) {
@@ -413,12 +438,12 @@ export class ManagedBrowserAuth {
 
             let rawCookies: Array<{ name: string; value: string; domain: string }>;
             try {
-              rawCookies = await this._withinDeadline(
-                session.cookies(), deadline, controller.signal
+              rawCookies = await this._readCookiesWithinDeadline(
+                session, epoch, deadline, controller
               );
               this._assertLoginCurrent(token, epoch, deadline, controller.signal);
             } catch (error) {
-              if (this._isControlError(error)) throw error;
+              if (this._isControlError(error) || error instanceof CleanupFailedError) throw error;
               this._assertLoginCurrent(token, epoch, deadline, controller.signal);
               if (session.isClosed()) {
                 this._setLoginState(
@@ -426,7 +451,7 @@ export class ManagedBrowserAuth {
                 );
                 return;
               }
-              await this._pollSleep(deadline, controller.signal);
+              await this._pollSleep(deadline, controller);
               this._assertLoginCurrent(token, epoch, deadline, controller.signal);
               continue;
             }
@@ -436,8 +461,10 @@ export class ManagedBrowserAuth {
               const header = formatCookieHeader(allowed);
               let valid = false;
               try {
-                valid = await this._withinDeadline(
-                  this._validator.validate(header), deadline, controller.signal
+                valid = await this._awaitDrained(
+                  this._validator.validate(header, controller.signal),
+                  deadline,
+                  controller
                 );
                 this._assertLoginCurrent(token, epoch, deadline, controller.signal);
               } catch (error) {
@@ -453,7 +480,7 @@ export class ManagedBrowserAuth {
               }
             }
 
-            await this._pollSleep(deadline, controller.signal);
+            await this._pollSleep(deadline, controller);
             this._assertLoginCurrent(token, epoch, deadline, controller.signal);
           }
         } finally {
@@ -464,7 +491,9 @@ export class ManagedBrowserAuth {
               this._setCleanupFailure(epoch);
               throw new CleanupFailedError();
             }
-            this._assertLoginCurrent(token, epoch, deadline, controller.signal);
+            if (!controller.signal.aborted) {
+              this._assertLoginCurrent(token, epoch, deadline, controller.signal);
+            }
           }
         }
 
@@ -479,13 +508,16 @@ export class ManagedBrowserAuth {
       });
     } catch (error) {
       if (error instanceof CleanupFailedError) throw new Error(MSG_FAILURE);
-      if (!this._canWriteLogin(token, epoch, controller.signal)) return;
       if (error instanceof OperationTimedOutError) {
-        this._state = "timed_out";
-        this._message = MSG_TIMED_OUT;
-      } else if (error instanceof OperationAbortedError || error instanceof OperationStaleError) {
+        if (this._canWriteLoginAfterInterrupt(token, epoch)) {
+          this._state = "timed_out";
+          this._message = MSG_TIMED_OUT;
+        }
         return;
-      } else if (error instanceof AuthDependencyError) {
+      }
+      if (error instanceof OperationAbortedError || error instanceof OperationStaleError) return;
+      if (!this._canWriteLogin(token, epoch, controller.signal)) return;
+      if (error instanceof AuthDependencyError) {
         this._state = "dependency_missing";
         this._message = MSG_DEPENDENCY;
       } else if (error instanceof AuthProfileLockedError) {
@@ -498,85 +530,121 @@ export class ManagedBrowserAuth {
   }
 
   private async _openWithinDeadline(
+    profileDir: string,
     headless: boolean,
     epoch: number,
     deadline: number,
-    signal: AbortSignal
+    controller: AbortController
   ): Promise<BrowserSession> {
-    this._assertCurrent(epoch, deadline, signal);
-    const remaining = this._remaining(deadline);
-    const openPromise = this._backend.open(this._profileDir, {
+    this._assertCurrent(epoch, deadline, controller.signal);
+    const openPromise = this._backend.open(profileDir, {
       headless,
-      timeoutMs: remaining,
+      timeoutMs: this._remaining(deadline),
     });
     try {
-      return await this._withinDeadline(openPromise, deadline, signal);
+      return await this._awaitDrained(openPromise, deadline, controller, {
+        onDrained: async (result) => {
+          if (result.status === "fulfilled") await result.value.close();
+        },
+      });
     } catch (error) {
-      if (this._isControlError(error)) {
-        this._registerLateOpenDrain(openPromise, epoch);
-      }
+      if (error instanceof CleanupFailedError) this._setCleanupFailure(epoch);
       throw error;
     }
   }
 
-  private _registerLateOpenDrain(
-    openPromise: Promise<BrowserSession>,
-    epoch: number
-  ): void {
-    const previousDrain = this._lateOpenDrain;
-    const cleanup = openPromise.then(
-      async (lateSession) => {
-        try {
-          await lateSession.close();
-        } catch {
-          this._setCleanupFailure(epoch);
-        }
-      },
-      () => {}
-    );
-    this._lateOpenDrain = Promise.all([previousDrain, cleanup]).then(() => {});
+  private async _readCookiesWithinDeadline(
+    session: BrowserSession,
+    epoch: number,
+    deadline: number,
+    controller: AbortController
+  ): Promise<Array<{ name: string; value: string; domain: string }>> {
+    const cookiePromise = session.cookies();
+    try {
+      return await this._awaitDrained(cookiePromise, deadline, controller, {
+        onInterrupt: async () => { await session.close(); },
+      });
+    } catch (error) {
+      if (error instanceof CleanupFailedError) this._setCleanupFailure(epoch);
+      throw error;
+    }
   }
 
-  private async _drainLateOpen(): Promise<void> {
-    await this._lateOpenDrain;
-  }
-
-  private _withinDeadline<T>(
+  private async _awaitDrained<T>(
     operation: Promise<T>,
     deadline: number,
-    signal: AbortSignal
+    controller: AbortController,
+    hooks: InterruptHooks<T> = {}
   ): Promise<T> {
-    if (signal.aborted) return Promise.reject(new OperationAbortedError());
-    const remaining = this._remaining(deadline);
-    if (remaining <= 0) return Promise.reject(new OperationTimedOutError());
+    const operationResult = operation.then<Settled<T>, Settled<T>>(
+      (value) => ({ status: "fulfilled", value }),
+      (reason) => ({ status: "rejected", reason })
+    );
 
-    return new Promise<T>((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (callback: () => void): void => {
-        if (settled) return;
-        settled = true;
-        if (timer !== undefined) clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-        callback();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let removeAbortListener: () => void = () => {};
+    const interrupt = new Promise<OperationAbortedError | OperationTimedOutError>((resolve) => {
+      let interrupted = false;
+      const finish = (error: OperationAbortedError | OperationTimedOutError): void => {
+        if (interrupted) return;
+        interrupted = true;
+        resolve(error);
       };
-      const onAbort = (): void => finish(() => reject(new OperationAbortedError()));
+      const onAbort = (): void => { finish(new OperationAbortedError()); };
+      removeAbortListener = () => { controller.signal.removeEventListener("abort", onAbort); };
 
-      signal.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(
-        () => finish(() => reject(new OperationTimedOutError())),
-        remaining
-      );
-      operation.then(
-        (value) => finish(() => resolve(value)),
-        (error) => finish(() => reject(error))
-      );
+      if (controller.signal.aborted) {
+        finish(new OperationAbortedError());
+        return;
+      }
+      const remaining = this._remaining(deadline);
+      if (remaining <= 0) {
+        finish(new OperationTimedOutError());
+        controller.abort();
+        return;
+      }
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        finish(new OperationTimedOutError());
+        controller.abort();
+      }, remaining);
     });
+
+    const winner = await Promise.race([
+      operationResult.then((result) => ({ kind: "operation" as const, result })),
+      interrupt.then((error) => ({ kind: "interrupt" as const, error })),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    removeAbortListener();
+
+    if (winner.kind === "operation") {
+      if (winner.result.status === "fulfilled") return winner.result.value;
+      throw winner.result.reason;
+    }
+
+    let cleanupFailed = false;
+    try {
+      await hooks.onInterrupt?.();
+    } catch {
+      cleanupFailed = true;
+    }
+    const drained = await operationResult;
+    try {
+      await hooks.onDrained?.(drained);
+    } catch {
+      cleanupFailed = true;
+    }
+    if (cleanupFailed) throw new CleanupFailedError();
+    throw winner.error;
   }
 
-  private async _pollSleep(deadline: number, signal: AbortSignal): Promise<void> {
+  private async _pollSleep(deadline: number, controller: AbortController): Promise<void> {
     const duration = Math.min(this._pollInterval, Math.max(0, this._remaining(deadline)));
-    await this._withinDeadline(this._sleep(duration, signal), deadline, signal);
+    await this._awaitDrained(
+      this._sleep(duration, controller.signal),
+      deadline,
+      controller
+    );
   }
 
   private _mapResolveError(error: unknown, epoch: number, signal: AbortSignal): Error {
@@ -585,7 +653,7 @@ export class ManagedBrowserAuth {
       return new Error(MSG_FAILURE);
     }
     if (error instanceof OperationTimedOutError) {
-      if (this._canWrite(epoch, signal)) {
+      if (epoch === this._credentialEpoch) {
         this._state = "timed_out";
         this._message = MSG_TIMED_OUT;
       }
@@ -602,17 +670,24 @@ export class ManagedBrowserAuth {
         this._state = "dependency_missing";
         this._message = MSG_DEPENDENCY;
       }
-      return error;
+      return new AuthDependencyError(MSG_DEPENDENCY);
     }
     if (error instanceof AuthProfileLockedError) {
       if (this._canWrite(epoch, signal)) {
         this._state = "profile_locked";
         this._message = MSG_PROFILE_LOCKED;
       }
-      return error;
+      return new AuthProfileLockedError(MSG_PROFILE_LOCKED);
     }
     if (this._canWrite(epoch, signal)) this._setFailed();
     return new Error(MSG_FAILURE);
+  }
+
+  private _getProfileDir(): string {
+    if (this._profileDir !== undefined) return this._profileDir;
+    const resolved = this._defaultProfileDir();
+    this._profileDir = resolved;
+    return resolved;
   }
 
   private _advanceCredentialEpoch(): number {
@@ -644,6 +719,10 @@ export class ManagedBrowserAuth {
 
   private _canWriteLogin(token: string, epoch: number, signal: AbortSignal): boolean {
     return this._canWrite(epoch, signal) && this._activeRun?.token === token;
+  }
+
+  private _canWriteLoginAfterInterrupt(token: string, epoch: number): boolean {
+    return epoch === this._credentialEpoch && this._activeRun?.token === token;
   }
 
   private _setLoginState(

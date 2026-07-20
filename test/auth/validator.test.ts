@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HttpSessionValidator } from "../../src/auth/validator.js";
 
 function makeResponse(
@@ -143,11 +143,16 @@ describe("HttpSessionValidator", () => {
 
   // --- single deadline ---
   it("bounded by a single deadline even when body parsing hangs", async () => {
-    const validator = new HttpSessionValidator(async () => {
+    const validator = new HttpSessionValidator(async (_url, init) => {
+      const signal = init?.signal;
       return {
         status: 200,
         headers: new Headers(),
-        json: async () => new Promise<never>(() => {}), // hangs forever
+        json: async () => new Promise<never>((_resolve, reject) => {
+          const onAbort = (): void => { reject(new Error("body read aborted")); };
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener("abort", onAbort, { once: true });
+        }),
       } as unknown as Response;
     }, 100); // 100ms timeout
     const start = Date.now();
@@ -172,5 +177,36 @@ describe("HttpSessionValidator", () => {
     expect(signals.length).toBe(2);
     // Both calls must use the same signal object
     expect(signals[0]).toBe(signals[1]);
+  });
+
+  it("honors an external abort signal and removes its listener after draining fetch", async () => {
+    let requestSignal: AbortSignal | undefined;
+    let rejectFetch: ((error: Error) => void) | undefined;
+    let fetchStarted = false;
+    const validator = new HttpSessionValidator(async (_url, init) => {
+      requestSignal = init?.signal ?? undefined;
+      fetchStarted = true;
+      return new Promise<Response>((_resolve, reject) => { rejectFetch = reject; });
+    }, 10_000);
+    const external = new AbortController();
+    const removeSpy = vi.spyOn(external.signal, "removeEventListener");
+
+    let validatorSettled = false;
+    const validation = validator.validate("JSESSIONID=secret", external.signal).then((value) => {
+      validatorSettled = true;
+      return value;
+    });
+    while (!fetchStarted) await Promise.resolve();
+    external.abort();
+    await Promise.resolve();
+    const abortedBeforeFetchSettlement = requestSignal?.aborted;
+    const settledBeforeFetchSettlement = validatorSettled;
+
+    rejectFetch?.(new Error("fetch observed abort"));
+    await expect(validation).resolves.toBe(false);
+    expect(abortedBeforeFetchSettlement).toBe(true);
+    expect(settledBeforeFetchSettlement).toBe(false);
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    removeSpy.mockRestore();
   });
 });

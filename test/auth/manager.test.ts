@@ -35,6 +35,46 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
+interface ControlledValidation {
+  validate(header: string, signal?: AbortSignal): Promise<boolean>;
+  release(value: boolean): void;
+  readonly calls: number;
+  readonly aborted: boolean;
+  readonly settled: boolean;
+}
+
+function controlledValidation(): ControlledValidation {
+  let calls = 0;
+  let aborted = false;
+  let settled = false;
+  let release: ((value: boolean) => void) | undefined;
+
+  return {
+    validate: async (_header: string, signal?: AbortSignal) => {
+      calls += 1;
+      return new Promise<boolean>((resolve) => {
+        const finish = (value: boolean): void => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        };
+        const onAbort = (): void => {
+          aborted = true;
+          finish(false);
+        };
+        release = finish;
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    release: (value: boolean) => { release?.(value); },
+    get calls() { return calls; },
+    get aborted() { return aborted; },
+    get settled() { return settled; },
+  };
+}
+
 async function waitUntil(predicate: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     if (predicate()) return;
@@ -118,9 +158,10 @@ interface Harness {
 function createHarness(options: {
   sessions?: ControlledSession[];
   events?: string[];
-  validate?: (header: string) => Promise<boolean>;
+  validate?: (header: string, signal?: AbortSignal) => Promise<boolean>;
   profilePresent?: boolean;
   removeError?: Error;
+  removeGate?: Deferred<void>;
   timeout?: number;
   pollInterval?: number;
   system?: string;
@@ -156,6 +197,7 @@ function createHarness(options: {
     removeOwnedProfile: async () => {
       events.push("remove");
       removeCalls += 1;
+      if (options.removeGate) await options.removeGate.promise;
       if (options.removeError) throw options.removeError;
       profilePresent = false;
     },
@@ -243,46 +285,124 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
     expect(harness.removeCalls).toBe(0);
 
     closeGate.resolve();
+    pollGate.reject(new Error("cookie read drained after close"));
     await expect(logout).resolves.toEqual({ status: "logged_out" });
     expect(events.indexOf("close:end")).toBeLessThan(events.indexOf("remove"));
     expect(harness.auth.statusNow()).toMatchObject({ status: "missing", cookieNames: [] });
+  });
+
+  it("linearizes startLogin after an in-flight confirmed logout", async () => {
+    const events: string[] = [];
+    const removeGate = deferred<void>();
+    const cookies = deferred<WikiCookie[]>();
+    const session = new ControlledSession(events, () => cookies.promise);
+    const harness = createHarness({ events, sessions: [session], removeGate });
+
+    const logout = harness.auth.logout(true);
+    await waitUntil(() => harness.removeCalls === 1);
+    let startSettled = false;
+    const start = harness.auth.startLogin().then((snapshot) => {
+      startSettled = true;
+      return snapshot;
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const settledDuringLogout = startSettled;
+    const opensDuringLogout = harness.openCalls.length;
+
+    removeGate.resolve();
+    await logout;
+    const started = await start;
+    await waitUntil(() => session.cookiesCalls === 1);
+    const liveSessionId = harness.auth.statusNow().sessionId;
+    session.closeFromBrowser();
+    cookies.reject(new Error("closed"));
+    await harness.auth.waitForTerminalState();
+
+    expect(settledDuringLogout).toBe(false);
+    expect(opensDuringLogout).toBe(0);
+    expect(started.sessionId).toMatch(/^login-/);
+    expect(liveSessionId).toBe(started.sessionId);
+  });
+
+  it("linearizes startLogin after an in-flight shutdown", async () => {
+    const events: string[] = [];
+    const oldCookies = deferred<WikiCookie[]>();
+    const closeGate = deferred<void>();
+    const oldSession = new ControlledSession(events, () => oldCookies.promise, { closeGate });
+    const newCookies = deferred<WikiCookie[]>();
+    const newSession = new ControlledSession(events, () => newCookies.promise);
+    const harness = createHarness({ events, sessions: [oldSession, newSession] });
+
+    const oldStart = await harness.auth.startLogin();
+    await waitUntil(() => oldSession.cookiesCalls === 1);
+    const shutdown = harness.auth.shutdown();
+    await waitUntil(() => oldSession.closeCalls === 1);
+    let startSettled = false;
+    const start = harness.auth.startLogin().then((snapshot) => {
+      startSettled = true;
+      return snapshot;
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const settledDuringShutdown = startSettled;
+    const opensDuringShutdown = harness.openCalls.length;
+
+    closeGate.resolve();
+    oldCookies.reject(new Error("closed during shutdown"));
+    await shutdown;
+    const started = await start;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    const openedFreshSession = newSession.cookiesCalls === 1;
+    const liveSessionId = harness.auth.statusNow().sessionId;
+    if (openedFreshSession) {
+      newSession.closeFromBrowser();
+      newCookies.reject(new Error("closed"));
+      await harness.auth.waitForTerminalState();
+    }
+
+    expect(settledDuringShutdown).toBe(false);
+    expect(opensDuringShutdown).toBe(1);
+    expect(openedFreshSession).toBe(true);
+    expect(started.sessionId).not.toBe(oldStart.sessionId);
+    expect(liveSessionId).toBe(started.sessionId);
   });
 
   it("orders an in-flight resolve before logout deletion without a stale write", async () => {
     const events: string[] = [];
-    const validation = deferred<boolean>();
+    const validation = controlledValidation();
     const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
-    const harness = createHarness({ events, sessions: [session], validate: () => validation.promise });
+    const harness = createHarness({ events, sessions: [session], validate: validation.validate });
 
     const resolve = harness.auth.resolveCookie();
-    await waitUntil(() => session.cookiesCalls === 1);
+    await waitUntil(() => validation.calls === 1);
     const logout = harness.auth.logout(true);
 
     await expect(resolve).rejects.toThrow(AuthRequiredError);
     await expect(logout).resolves.toEqual({ status: "logged_out" });
-    validation.resolve(true);
-    await Promise.resolve();
+    const drained = { aborted: validation.aborted, settled: validation.settled };
+    validation.release(false);
     expect(events.indexOf("close:end")).toBeLessThan(events.indexOf("remove"));
     expect(harness.auth.statusNow()).toMatchObject({ status: "missing", cookieNames: [] });
+    expect(drained).toEqual({ aborted: true, settled: true });
   });
 
   it("shutdown drains headless validation and prevents late cache writes", async () => {
     const events: string[] = [];
-    const validation = deferred<boolean>();
+    const validation = controlledValidation();
     const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
-    const harness = createHarness({ events, sessions: [session], validate: () => validation.promise });
+    const harness = createHarness({ events, sessions: [session], validate: validation.validate });
 
     const resolve = harness.auth.resolveCookie();
-    await waitUntil(() => session.cookiesCalls === 1);
+    await waitUntil(() => validation.calls === 1);
     await harness.auth.shutdown();
     await expect(resolve).rejects.toThrow(AuthRequiredError);
-    validation.resolve(true);
-    await Promise.resolve();
+    const drained = { aborted: validation.aborted, settled: validation.settled };
+    validation.release(false);
 
     expect(session.closeCalls).toBe(1);
     expect(harness.auth.statusNow()).toMatchObject({
       status: "missing", authenticated: false, cookieNames: [],
     });
+    expect(drained).toEqual({ aborted: true, settled: true });
   });
 
   it("invalidate during resolve prevents a stale cache write", async () => {
@@ -302,22 +422,45 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
     expect(session.closeCalls).toBe(1);
   });
 
+  it("removes the cached secret synchronously while the browser mutex is gated", async () => {
+    const events: string[] = [];
+    const cachedSession = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const visibleCookies = deferred<WikiCookie[]>();
+    const visible = new ControlledSession(events, () => visibleCookies.promise);
+    const harness = createHarness({ events, sessions: [cachedSession, visible] });
+
+    await harness.auth.resolveCookie();
+    await harness.auth.startLogin();
+    await waitUntil(() => visible.cookiesCalls === 1);
+    harness.auth.invalidate();
+    const cachedHeader = (harness.auth as unknown as {
+      _cachedHeader?: string;
+    })._cachedHeader;
+
+    visible.closeFromBrowser();
+    visibleCookies.reject(new Error("closed by invalidation"));
+    await harness.auth.waitForTerminalState();
+    expect(cachedHeader).toBeUndefined();
+    expect(JSON.stringify(harness.auth.statusNow())).not.toContain("secret");
+  });
+
   it("times out a delayed validator and ignores its late success", async () => {
     const events: string[] = [];
-    const validation = deferred<boolean>();
+    const validation = controlledValidation();
     const session = new ControlledSession(events, async () => [WIKI_COOKIE]);
     const harness = createHarness({
-      events, sessions: [session], validate: () => validation.promise, timeout: 20,
+      events, sessions: [session], validate: validation.validate, timeout: 20,
     });
 
     await harness.auth.startLogin();
-    await waitUntil(() => session.cookiesCalls === 1);
+    await waitUntil(() => validation.calls === 1);
     await harness.auth.waitForTerminalState();
+    const drained = { aborted: validation.aborted, settled: validation.settled };
+    validation.release(true);
     expect(harness.auth.statusNow()).toMatchObject({
       status: "timed_out", authenticated: false, cookieNames: [],
     });
-    validation.resolve(true);
-    await Promise.resolve();
+    expect(drained).toEqual({ aborted: true, settled: true });
     expect(harness.auth.statusNow().status).toBe("timed_out");
     expect(session.closeCalls).toBe(1);
   });
@@ -349,34 +492,77 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
     expect(unusedHeadless.closeCalls).toBe(0);
   });
 
-  it("drains a late-open session before permitting another Profile context", async () => {
+  it("does not settle a timed-out resolve until late open has closed", async () => {
     const events: string[] = [];
     const lateOpen = deferred<ControlledSession>();
     const lateSession = new ControlledSession(events, async () => [WIKI_COOKIE]);
-    const nextSession = new ControlledSession(events, async () => [WIKI_COOKIE]);
-    const harness = createHarness({ timeout: 50 });
+    const harness = createHarness({ timeout: 20 });
     const backend = (harness.auth as unknown as {
       _backend: { open: () => Promise<ControlledSession> };
     })._backend;
-    let opens = 0;
     backend.open = () => {
-      opens += 1;
-      events.push(`custom-open:${opens}`);
-      return opens === 1 ? lateOpen.promise : Promise.resolve(nextSession);
+      events.push("custom-open");
+      return lateOpen.promise;
     };
 
-    await expect(harness.auth.resolveCookie()).rejects.toThrow(AuthRequiredError);
-    expect(harness.auth.statusNow().status).toBe("timed_out");
-
-    const nextResolve = harness.auth.resolveCookie();
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    expect(opens).toBe(1);
+    let settled = false;
+    const resolve = harness.auth.resolveCookie();
+    void resolve.then(
+      () => { settled = true; },
+      () => { settled = true; }
+    );
+    await new Promise<void>((done) => setTimeout(done, 30));
+    const settledBeforeOpen = settled;
 
     lateOpen.resolve(lateSession);
-    await expect(nextResolve).resolves.toMatchObject({ cookieNames: ["JSESSIONID"] });
+    await expect(resolve).rejects.toThrow(AuthRequiredError);
+    expect(settledBeforeOpen).toBe(false);
     expect(lateSession.closeCalls).toBe(1);
-    expect(events.indexOf("close:end")).toBeLessThan(events.indexOf("custom-open:2"));
-    expect(nextSession.closeCalls).toBe(1);
+    expect(harness.auth.statusNow().status).toBe("timed_out");
+  });
+
+  it("does not settle timed-out login until late open has closed", async () => {
+    const events: string[] = [];
+    const lateOpen = deferred<ControlledSession>();
+    const lateSession = new ControlledSession(events, async () => [WIKI_COOKIE]);
+    const harness = createHarness({ timeout: 20 });
+    const backend = (harness.auth as unknown as {
+      _backend: { open: () => Promise<ControlledSession> };
+    })._backend;
+    backend.open = () => lateOpen.promise;
+
+    await harness.auth.startLogin();
+    let settled = false;
+    const terminal = harness.auth.waitForTerminalState().finally(() => { settled = true; });
+    await new Promise<void>((done) => setTimeout(done, 30));
+    const settledBeforeOpen = settled;
+
+    lateOpen.resolve(lateSession);
+    await terminal;
+    expect(settledBeforeOpen).toBe(false);
+    expect(lateSession.closeCalls).toBe(1);
+    expect(harness.auth.statusNow().status).toBe("timed_out");
+  });
+
+  it("closes then drains an interrupted cookie read before terminal return", async () => {
+    const events: string[] = [];
+    const cookies = deferred<WikiCookie[]>();
+    const session = new ControlledSession(events, () => cookies.promise);
+    const harness = createHarness({ events, sessions: [session], timeout: 20 });
+
+    await harness.auth.startLogin();
+    await waitUntil(() => session.cookiesCalls === 1);
+    let settled = false;
+    const terminal = harness.auth.waitForTerminalState().finally(() => { settled = true; });
+    await new Promise<void>((done) => setTimeout(done, 30));
+    const settledBeforeCookie = settled;
+    const closeCallsBeforeCookie = session.closeCalls;
+
+    cookies.reject(new Error("context closed after close"));
+    await terminal;
+    expect(settledBeforeCookie).toBe(false);
+    expect(closeCallsBeforeCookie).toBeGreaterThanOrEqual(1);
+    expect(harness.auth.statusNow().status).toBe("timed_out");
   });
 
   it("classifies a rejected cookie read from a closed window as cancelled", async () => {
@@ -405,7 +591,10 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
 
     await harness.auth.startLogin();
     await waitUntil(() => session.cookiesCalls === 1);
-    await expect(harness.auth.logout(true)).rejects.toThrow(/^Authentication command failed\.$/);
+    const logout = harness.auth.logout(true);
+    await waitUntil(() => session.closeCalls === 1);
+    cookies.reject(new Error("cookie read drained after failed close"));
+    await expect(logout).rejects.toThrow(/^Authentication command failed\.$/);
     expect(harness.removeCalls).toBe(0);
     expect(harness.auth.statusNow()).toMatchObject({
       status: "failed", message: "Authentication command failed.",
@@ -452,7 +641,10 @@ describe("ManagedBrowserAuth concurrency and lifecycle", () => {
 
     await harness.auth.startLogin();
     await waitUntil(() => session.cookiesCalls === 1);
-    await expect(harness.auth.shutdown()).rejects.toThrow(/^Authentication command failed\.$/);
+    const shutdown = harness.auth.shutdown();
+    await waitUntil(() => session.closeCalls === 1);
+    cookies.reject(new Error("cookie read drained after failed close"));
+    await expect(shutdown).rejects.toThrow(/^Authentication command failed\.$/);
     expect(harness.auth.statusNow().status).toBe("failed");
     await session.close();
   });
@@ -562,15 +754,26 @@ describe("ManagedBrowserAuth state and safety", () => {
   });
 
   it.each([
-    [new AuthDependencyError("private dependency detail"), "dependency_missing"],
-    [new AuthProfileLockedError("private lock detail"), "profile_locked"],
-  ])("maps a known browser error safely", async (browserError, status) => {
+    [
+      new AuthDependencyError("private dependency detail"),
+      "dependency_missing",
+      "Automatic login dependencies are not available. Install with: npm install playwright-core",
+    ],
+    [
+      new AuthProfileLockedError("private lock detail"),
+      "profile_locked",
+      "The managed browser profile is locked by another process.",
+    ],
+  ])("maps a known browser error safely", async (browserError, status, safeMessage) => {
     const harness = createHarness();
     const backend = (harness.auth as unknown as {
       _backend: { open: () => Promise<never> };
     })._backend;
     backend.open = async () => { throw browserError; };
-    await expect(harness.auth.resolveCookie()).rejects.toBeInstanceOf(browserError.constructor);
+    const rejection = harness.auth.resolveCookie();
+    await expect(rejection).rejects.toBeInstanceOf(browserError.constructor);
+    await expect(rejection).rejects.toThrow(safeMessage);
+    await expect(rejection).rejects.not.toThrow(/private/);
     expect(harness.auth.statusNow().status).toBe(status);
   });
 
@@ -580,19 +783,45 @@ describe("ManagedBrowserAuth state and safety", () => {
     await expect(harness.auth.resolveCookie()).rejects.toThrow(UnsupportedPlatformError);
     expect(harness.openCalls).toHaveLength(0);
   });
+
+  it("does not resolve the default Profile path for injected Linux", async () => {
+    let profileCalls = 0;
+    let backendCalls = 0;
+    const auth = new ManagedBrowserAuth({
+      system: "Linux",
+      defaultProfileDir: () => {
+        profileCalls += 1;
+        throw new Error("default Profile must stay lazy");
+      },
+      backend: {
+        open: async () => {
+          backendCalls += 1;
+          throw new Error("backend must not open");
+        },
+      },
+      validator: { validate: async () => false },
+    });
+
+    expect((await auth.startLogin()).status).toBe("unsupported_platform");
+    await expect(auth.resolveCookie()).rejects.toThrow(
+      "Managed login is supported on macOS only."
+    );
+    expect(profileCalls).toBe(0);
+    expect(backendCalls).toBe(0);
+  });
 });
 
 describe("ManagedBrowserAuth production defaults", () => {
   it("constructs a complete zero-argument production object", () => {
     const auth = new ManagedBrowserAuth();
     const dependencies = auth as unknown as {
-      _backend: unknown; _validator: unknown; _profileDir: string;
-      _system: string; _uuid: () => string;
+      _backend: unknown; _validator: unknown; _profileDir?: string;
+      _defaultProfileDir: () => string; _system: string; _uuid: () => string;
     };
     expect(dependencies._backend).toBeInstanceOf(PlaywrightBrowserBackend);
     expect(dependencies._validator).toBeInstanceOf(HttpSessionValidator);
-    expect(dependencies._profileDir).toBe(defaultProfileDir());
-    expect(dependencies._profileDir).not.toBe("");
+    expect(dependencies._profileDir).toBeUndefined();
+    expect(dependencies._defaultProfileDir()).toBe(defaultProfileDir());
     expect(dependencies._system).toBe(osType());
     expect(dependencies._uuid()).toMatch(/^[0-9a-f]{8}-[0-9a-f-]{27}$/i);
   });
@@ -603,6 +832,23 @@ describe("ManagedBrowserAuth production defaults", () => {
     expect(first.statusNow()).toMatchObject({
       status: "missing", authenticated: false, cookieNames: [],
     });
+  });
+
+  it("creates a zero-argument singleton on Linux without resolving a Profile", async () => {
+    vi.resetModules();
+    vi.doMock("node:os", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:os")>();
+      return { ...actual, type: () => "Linux" };
+    });
+    try {
+      const linuxManager = await import("../../src/auth/manager.js");
+      const auth = linuxManager.getManagedAuth();
+      expect(auth.statusNow().status).toBe("missing");
+      expect((await auth.startLogin()).status).toBe("unsupported_platform");
+    } finally {
+      vi.doUnmock("node:os");
+      vi.resetModules();
+    }
   });
 });
 
