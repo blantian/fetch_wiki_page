@@ -21,10 +21,10 @@ describe("published product contract", () => {
     expect(server.$schema).toBe(
       "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
     );
-    expect(server.name).toBe("io.github.buluesky/confluence-wiki-mcp");
+    expect(server.name).toBe("io.github.blantian/confluence-wiki-mcp");
     expect(server.version).toBe(pkg.version);
     expect(server.repository).toEqual({
-      url: "https://github.com/buluesky/fetch_wiki_page",
+      url: "https://github.com/blantian/fetch_wiki_page",
       source: "github",
     });
     expect(server.packages).toHaveLength(1);
@@ -46,11 +46,11 @@ describe("published product contract", () => {
     expect(pkg.license).toBe("MIT");
     expect(pkg.repository).toEqual({
       type: "git",
-      url: "git+https://github.com/buluesky/fetch_wiki_page.git",
+      url: "git+https://github.com/blantian/fetch_wiki_page.git",
     });
-    expect(pkg.homepage).toBe("https://github.com/buluesky/fetch_wiki_page#readme");
+    expect(pkg.homepage).toBe("https://github.com/blantian/fetch_wiki_page#readme");
     expect(pkg.bugs).toEqual({
-      url: "https://github.com/buluesky/fetch_wiki_page/issues",
+      url: "https://github.com/blantian/fetch_wiki_page/issues",
     });
     expect(pkg.os).toEqual(["darwin"]);
     expect(pkg.files).toEqual([

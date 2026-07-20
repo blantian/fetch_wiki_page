@@ -61,7 +61,7 @@ try {
     pkg.name === "confluence-wiki-mcp-server" &&
     typeof pkg.version === "string" &&
     process.env.RELEASE_TAG === \`v\${pkg.version}\` &&
-    server.name === "io.github.buluesky/confluence-wiki-mcp" &&
+    server.name === "io.github.blantian/confluence-wiki-mcp" &&
     server.version === pkg.version &&
     Array.isArray(server.packages) &&
     server.packages.length === 1 &&
@@ -304,7 +304,7 @@ describe("verify-release-source pure function", () => {
     packages: { "": { name: "confluence-wiki-mcp-server", version: "0.2.0" } },
   };
   const validServer = {
-    name: "io.github.buluesky/confluence-wiki-mcp",
+    name: "io.github.blantian/confluence-wiki-mcp",
     version: "0.2.0",
     packages: [
       {
@@ -348,7 +348,7 @@ describe("verify-release-source pure function", () => {
       validTag,
     );
     expect(result.valid).toBe(false);
-    expect(result.errors).toContain("server.name must be io.github.buluesky/confluence-wiki-mcp");
+    expect(result.errors).toContain("server.name must be io.github.blantian/confluence-wiki-mcp");
   });
 
   test("rejects wrong transport type", () => {
@@ -398,7 +398,7 @@ describe("verify-release-source pure function", () => {
 describe("verify-release-artifact pure function", () => {
   const validPkg = { name: "confluence-wiki-mcp-server", version: "0.2.0" };
   const validServer = {
-    name: "io.github.buluesky/confluence-wiki-mcp",
+    name: "io.github.blantian/confluence-wiki-mcp",
     version: "0.2.0",
     packages: [
       {

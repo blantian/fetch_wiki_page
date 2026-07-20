@@ -30,11 +30,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/buluesky/fetch_wiki_page.git"
+    "url": "git+https://github.com/blantian/fetch_wiki_page.git"
   },
-  "homepage": "https://github.com/buluesky/fetch_wiki_page#readme",
+  "homepage": "https://github.com/blantian/fetch_wiki_page#readme",
   "bugs": {
-    "url": "https://github.com/buluesky/fetch_wiki_page/issues"
+    "url": "https://github.com/blantian/fetch_wiki_page/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.4",
