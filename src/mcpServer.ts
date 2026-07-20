@@ -5,8 +5,8 @@ import {
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { z } from "zod";
 
+import { AuthRequiredError } from "./auth/index.js";
 import { ConfluenceClient, toStructuredError, WIKI_BASE_URL } from "./confluence.js";
-import { cookieSourceInfo, type EnvLike } from "./cookie.js";
 
 const TOOL_NAMES = [
   "fetch_wiki_page",
@@ -21,15 +21,12 @@ const TOOL_NAMES = [
   "get_wiki_requirement_bundle"
 ] as const;
 
-export function wikiHealthPayload(env: EnvLike = process.env, defaultCookieFile?: string) {
-  const cookieInfo = cookieSourceInfo(env, defaultCookieFile);
-
+export function wikiHealthPayload() {
   return {
-    configured: cookieInfo.configured,
+    configured: false,
     baseUrl: WIKI_BASE_URL,
-    cookieSource: cookieInfo.cookieSource,
-    cookieFile: cookieInfo.cookieFile,
-    cookieNames: cookieInfo.cookieNames,
+    cookieSource: "missing" as const,
+    cookieNames: [] as string[],
     sdk: "stdio",
     tools: [...TOOL_NAMES]
   };
@@ -93,7 +90,16 @@ const getWikiRequirementBundleSchema = z.object({
   referenceDepth: z.number().int().min(1).max(2).default(1)
 });
 
-export function createMcpServer(client = new ConfluenceClient()): Server {
+export function createMcpServer(client?: ConfluenceClient): Server {
+  const contentClient = (): ConfluenceClient => {
+    if (!client) {
+      throw new AuthRequiredError(
+        "Authentication is required. Run confluence-wiki-mcp auth login to sign in."
+      );
+    }
+    return client;
+  };
+
   const server = new Server(
     {
       name: "confluence-wiki-mcp-server",
@@ -268,17 +274,17 @@ export function createMcpServer(client = new ConfluenceClient()): Server {
     try {
       if (name === "fetch_wiki_page") {
         const input = fetchWikiPageSchema.parse(args ?? {});
-        return jsonToolResult(await client.fetchWikiPage(input));
+        return jsonToolResult(await contentClient().fetchWikiPage(input));
       }
 
       if (name === "search_wiki") {
         const input = searchWikiSchema.parse(args ?? {});
-        return jsonToolResult(await client.searchWiki(input));
+        return jsonToolResult(await contentClient().searchWiki(input));
       }
 
       if (name === "get_wiki_attachments") {
         const input = getWikiAttachmentsSchema.parse(args ?? {});
-        return jsonToolResult(await client.getWikiAttachments(input.pageId));
+        return jsonToolResult(await contentClient().getWikiAttachments(input.pageId));
       }
 
       if (name === "wiki_health_check") {
@@ -287,32 +293,32 @@ export function createMcpServer(client = new ConfluenceClient()): Server {
 
       if (name === "get_wiki_page_context") {
         const input = getWikiPageContextSchema.parse(args ?? {});
-        return jsonToolResult(await client.getWikiPageContext(input));
+        return jsonToolResult(await contentClient().getWikiPageContext(input));
       }
 
       if (name === "get_wiki_comments") {
         const input = getWikiCommentsSchema.parse(args ?? {});
-        return jsonToolResult(await client.getWikiComments(input.pageId, input));
+        return jsonToolResult(await contentClient().getWikiComments(input.pageId, input));
       }
 
       if (name === "get_wiki_references") {
         const input = getWikiReferencesSchema.parse(args ?? {});
-        return jsonToolResult(await client.getWikiReferences(input.pageId, input));
+        return jsonToolResult(await contentClient().getWikiReferences(input.pageId, input));
       }
 
       if (name === "get_wiki_assets") {
         const input = getWikiAssetsSchema.parse(args ?? {});
-        return jsonToolResult(await client.getWikiAssets(input.pageId, input));
+        return jsonToolResult(await contentClient().getWikiAssets(input.pageId, input));
       }
 
       if (name === "download_wiki_asset") {
         const input = downloadWikiAssetSchema.parse(args ?? {});
-        return jsonToolResult(await client.downloadWikiAsset(input));
+        return jsonToolResult(await contentClient().downloadWikiAsset(input));
       }
 
       if (name === "get_wiki_requirement_bundle") {
         const input = getWikiRequirementBundleSchema.parse(args ?? {});
-        return jsonToolResult(await client.getWikiRequirementBundle(input));
+        return jsonToolResult(await contentClient().getWikiRequirementBundle(input));
       }
 
       return jsonToolResult({ error: `未知工具：${name}` }, true);
