@@ -3,12 +3,22 @@ import type { AuthSnapshot } from "./auth/models.js";
 
 export type CliAuth = Pick<
   ManagedBrowserAuth,
-  "startLogin" | "waitForTerminalState" | "status" | "logout" | "shutdown"
+  "startLogin" | "waitForTerminalState" | "status" | "logout"
 >;
+
+export interface ShutdownCoordinator {
+  shutdown(): Promise<void>;
+}
+
+export interface ShutdownDependencies {
+  stopIngress(): Promise<void>;
+  shutdownAuth(): Promise<void>;
+}
 
 export interface CliDeps {
   startServer(): Promise<void>;
   auth: CliAuth;
+  shutdown: ShutdownCoordinator;
   stdout(value: string): void;
   stderr(value: string): void;
 }
@@ -25,9 +35,40 @@ const processSignalRegistrar: SignalRegistrar = {
   exit: (code) => { process.exit(code); },
 };
 
-/** Register process cleanup without writing to stdio or retaining stale signal listeners. */
-export function registerAuthShutdown(
-  auth: Pick<ManagedBrowserAuth, "shutdown">,
+const SAFE_SHUTDOWN_ERROR = "Runtime shutdown failed.";
+
+/** Stop request ingress before auth cleanup, exactly once across every caller. */
+export function createShutdownCoordinator(
+  dependencies: ShutdownDependencies
+): ShutdownCoordinator {
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdown = function (): Promise<void> {
+    if (shutdownPromise) return shutdownPromise;
+
+    // Defer work one microtask so the Promise is stored before close() can
+    // synchronously fire an onclose callback back into this coordinator.
+    shutdownPromise = Promise.resolve().then(async () => {
+      let failed = false;
+      try {
+        await dependencies.stopIngress();
+      } catch {
+        failed = true;
+      }
+      try {
+        await dependencies.shutdownAuth();
+      } catch {
+        failed = true;
+      }
+      if (failed) throw new Error(SAFE_SHUTDOWN_ERROR);
+    });
+    return shutdownPromise;
+  };
+  return { shutdown };
+}
+
+/** Register coordinated cleanup without writing to stdio or retaining stale listeners. */
+export function registerShutdownSignals(
+  coordinator: ShutdownCoordinator,
   registrar: SignalRegistrar = processSignalRegistrar
 ): () => void {
   let active = true;
@@ -44,7 +85,7 @@ export function registerAuthShutdown(
     if (!active || shutdownStarted) return;
     shutdownStarted = true;
     dispose();
-    void auth.shutdown()
+    void coordinator.shutdown()
       .catch(() => {
         // Signal cleanup failures must never leak internal details to stdio.
       })
@@ -99,25 +140,25 @@ async function runAuth(
   deps: CliDeps,
   operation: () => Promise<CommandResult>
 ): Promise<number> {
-  let shutdownStarted = false;
+  let result: CommandResult | undefined;
+  let failed = false;
   try {
-    const result = await operation();
-    shutdownStarted = true;
-    await deps.auth.shutdown();
-    writeJson(deps.stdout, result.payload);
-    return result.code;
+    result = await operation();
   } catch {
-    if (!shutdownStarted) {
-      try {
-        shutdownStarted = true;
-        await deps.auth.shutdown();
-      } catch {
-        // Authentication errors and cleanup errors share one fixed safe response.
-      }
-    }
+    failed = true;
+  }
+  try {
+    await deps.shutdown.shutdown();
+  } catch {
+    failed = true;
+  }
+
+  if (failed || result === undefined) {
     writeJson(deps.stderr, SAFE_FAILURE);
     return 1;
   }
+  writeJson(deps.stdout, result.payload);
+  return result.code;
 }
 
 function malformed(deps: CliDeps, usage: string): number {

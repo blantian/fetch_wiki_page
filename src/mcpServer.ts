@@ -7,6 +7,7 @@ import { z } from "zod";
 
 import { getManagedAuth, type ManagedBrowserAuth } from "./auth/manager.js";
 import type { AuthResolver, AuthSnapshot } from "./auth/models.js";
+import { createShutdownCoordinator, type ShutdownCoordinator } from "./cli.js";
 import { ConfluenceClient, toStructuredError, WIKI_BASE_URL } from "./confluence.js";
 import { WikiHttpClient } from "./httpClient.js";
 
@@ -58,6 +59,7 @@ export interface ProductionMcpFactories {
 export interface ProductionMcpRuntime {
   auth: ManagedBrowserAuth;
   server: Server;
+  shutdown: ShutdownCoordinator;
 }
 
 /** Compose production dependencies once so CLI and MCP requests share one auth lifecycle. */
@@ -69,10 +71,19 @@ export function createProductionMcpRuntime(
   const contentClient = (
     overrides.createContentClient ?? ((client) => new ConfluenceClient(client))
   )(http);
-  return {
-    auth,
-    server: createMcpServer({ auth, contentClient }),
+  const server = createMcpServer({ auth, contentClient });
+  const shutdown = createShutdownCoordinator({
+    stopIngress: () => server.close(),
+    shutdownAuth: () => auth.shutdown(),
+  });
+  const previousOnClose = server.onclose;
+  server.onclose = () => {
+    void shutdown.shutdown().catch(() => {
+      // Normal transport closure has no response channel for cleanup failures.
+    });
+    previousOnClose?.();
   };
+  return { auth, server, shutdown };
 }
 
 function safeSnapshot(snapshot: AuthSnapshot): Record<string, unknown> {

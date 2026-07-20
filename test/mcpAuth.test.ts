@@ -1,10 +1,12 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 
 import { ManagedBrowserAuth } from "../src/auth/manager.js";
 import type { AuthSnapshot } from "../src/auth/models.js";
-import { registerAuthShutdown } from "../src/cli.js";
+import { createShutdownCoordinator, registerShutdownSignals } from "../src/cli.js";
 import { ConfluenceClient } from "../src/confluence.js";
 import { WikiHttpClient } from "../src/httpClient.js";
 import { createMcpServer, createProductionMcpRuntime } from "../src/mcpServer.js";
@@ -17,6 +19,16 @@ function snapshot(overrides: Partial<AuthSnapshot> = {}): AuthSnapshot {
     cookieNames: [],
     ...overrides,
   };
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
 }
 
 function fakeDependencies() {
@@ -259,6 +271,7 @@ describe("production MCP composition", () => {
     expect(createHttpClient).toHaveBeenCalledWith(auth);
     expect(createContentClient).toHaveBeenCalledWith(httpClient);
     expect(runtime.auth).toBe(auth);
+    expect(runtime.shutdown).toBeDefined();
 
     const client = new Client({ name: "runtime-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -272,7 +285,71 @@ describe("production MCP composition", () => {
     }
   });
 
-  it("registers both termination signals once, drains shutdown once, and removes listeners", async () => {
+  it("cleans up auth when the real stdio transport closes normally", async () => {
+    const auth = new ManagedBrowserAuth({ system: "Linux" });
+    const shutdownAuth = vi.spyOn(auth, "shutdown");
+    const runtime = createProductionMcpRuntime({ getAuth: () => auth });
+    const transport = new StdioServerTransport(new PassThrough(), new PassThrough());
+    await runtime.server.connect(transport);
+
+    await transport.close();
+
+    await vi.waitFor(() => expect(shutdownAuth).toHaveBeenCalledOnce());
+  });
+
+  it("returns one Promise and stops ingress before auth cleanup", async () => {
+    const stopGate = deferred();
+    const events: string[] = [];
+    const stopIngress = vi.fn(async () => {
+      events.push("stop-start");
+      await stopGate.promise;
+      events.push("stop-end");
+    });
+    const shutdownAuth = vi.fn(async () => { events.push("auth"); });
+    const coordinator = createShutdownCoordinator({ stopIngress, shutdownAuth });
+
+    const first = coordinator.shutdown();
+    const second = coordinator.shutdown();
+    expect(second).toBe(first);
+    await vi.waitFor(() => expect(stopIngress).toHaveBeenCalledOnce());
+    expect(shutdownAuth).not.toHaveBeenCalled();
+
+    stopGate.resolve();
+    await first;
+    expect(events).toEqual(["stop-start", "stop-end", "auth"]);
+    expect(shutdownAuth).toHaveBeenCalledOnce();
+  });
+
+  it("runs both cleanup stages and replaces their errors with one fixed failure", async () => {
+    const stopIngress = vi.fn(async () => { throw new Error("secret transport path"); });
+    const shutdownAuth = vi.fn(async () => { throw new Error("secret-cookie"); });
+    const coordinator = createShutdownCoordinator({ stopIngress, shutdownAuth });
+
+    const result = coordinator.shutdown();
+
+    await expect(result).rejects.toThrow("Runtime shutdown failed.");
+    await expect(result).rejects.not.toThrow("secret");
+    expect(stopIngress).toHaveBeenCalledOnce();
+    expect(shutdownAuth).toHaveBeenCalledOnce();
+  });
+
+  it("reuses the in-flight Promise when server.close recursively fires onclose", async () => {
+    const auth = new ManagedBrowserAuth({ system: "Linux" });
+    const shutdownAuth = vi.spyOn(auth, "shutdown");
+    const runtime = createProductionMcpRuntime({ getAuth: () => auth });
+    const client = new Client({ name: "recursive-close-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([runtime.server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const first = runtime.shutdown.shutdown();
+    const second = runtime.shutdown.shutdown();
+
+    expect(second).toBe(first);
+    await first;
+    expect(shutdownAuth).toHaveBeenCalledOnce();
+  });
+
+  it("registers both signals once and exits after one coordinated shutdown", async () => {
     const listeners = new Map<NodeJS.Signals, () => void>();
     const registrar = {
       once: vi.fn((signal: NodeJS.Signals, listener: () => void) => {
@@ -283,21 +360,86 @@ describe("production MCP composition", () => {
       }),
       exit: vi.fn(),
     };
-    const auth = { shutdown: vi.fn(async () => {}) };
+    const coordinator = { shutdown: vi.fn(async () => {}) };
 
-    const dispose = registerAuthShutdown(auth, registrar);
+    const dispose = registerShutdownSignals(coordinator, registrar);
     const sigint = listeners.get("SIGINT");
     const sigterm = listeners.get("SIGTERM");
 
     expect(registrar.once.mock.calls.map(([signal]) => signal)).toEqual(["SIGINT", "SIGTERM"]);
     sigint?.();
     sigterm?.();
-    await vi.waitFor(() => expect(auth.shutdown).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(coordinator.shutdown).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(registrar.exit).toHaveBeenCalledWith(130));
     expect(registrar.off).toHaveBeenCalledWith("SIGINT", expect.any(Function));
     expect(registrar.off).toHaveBeenCalledWith("SIGTERM", expect.any(Function));
 
     dispose();
-    expect(auth.shutdown).toHaveBeenCalledOnce();
+    expect(coordinator.shutdown).toHaveBeenCalledOnce();
+    expect(registrar.exit).toHaveBeenCalledOnce();
+  });
+
+  it("closes stdio ingress before auth cleanup when signalled", async () => {
+    const stopGate = deferred();
+    const events: string[] = [];
+    const auth = new ManagedBrowserAuth({ system: "Linux" });
+    const shutdownAuth = vi.spyOn(auth, "shutdown").mockImplementation(async () => {
+      events.push("auth");
+    });
+    const runtime = createProductionMcpRuntime({ getAuth: () => auth });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const transport = new StdioServerTransport(input, output);
+    await runtime.server.connect(transport);
+    const closeServer = runtime.server.close.bind(runtime.server);
+    const close = vi.spyOn(runtime.server, "close").mockImplementation(async () => {
+      events.push("close-start");
+      await stopGate.promise;
+      events.push("close-end");
+      await closeServer();
+    });
+    const listeners = new Map<NodeJS.Signals, () => void>();
+    const registrar = {
+      once: vi.fn((signal: NodeJS.Signals, listener: () => void) => {
+        listeners.set(signal, listener);
+      }),
+      off: vi.fn(),
+      exit: vi.fn(),
+    };
+    registerShutdownSignals(runtime.shutdown, registrar);
+
+    listeners.get("SIGTERM")?.();
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(shutdownAuth).not.toHaveBeenCalled();
+    expect(events).toEqual(["close-start"]);
+
+    stopGate.resolve();
+    await vi.waitFor(() => expect(registrar.exit).toHaveBeenCalledWith(143));
+    expect(events).toEqual(["close-start", "close-end", "auth"]);
+    expect(output.readableLength).toBe(0);
+  });
+
+  it("sanitizes shutdown failure and still exits for the first signal only", async () => {
+    const listeners = new Map<NodeJS.Signals, () => void>();
+    const registrar = {
+      once: vi.fn((signal: NodeJS.Signals, listener: () => void) => {
+        listeners.set(signal, listener);
+      }),
+      off: vi.fn(),
+      exit: vi.fn(),
+    };
+    const coordinator = {
+      shutdown: vi.fn(async () => { throw new Error("secret-cookie"); }),
+    };
+
+    registerShutdownSignals(coordinator, registrar);
+    const sigint = listeners.get("SIGINT");
+    const sigterm = listeners.get("SIGTERM");
+    sigterm?.();
+    sigint?.();
+
+    await vi.waitFor(() => expect(registrar.exit).toHaveBeenCalledWith(143));
+    expect(coordinator.shutdown).toHaveBeenCalledOnce();
+    expect(registrar.exit).toHaveBeenCalledOnce();
   });
 });
