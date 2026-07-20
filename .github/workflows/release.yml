@@ -134,4 +134,4 @@ jobs:
             process.exit(1);
           }
           NODE
-          npm publish "$PACKAGE_TARBALL" --provenance --access public
+          npm publish "./$PACKAGE_TARBALL" --provenance --access public

@@ -75,7 +75,7 @@ try {
   process.exit(1);
 }
 NODE
-npm publish "\$PACKAGE_TARBALL" --provenance --access public
+npm publish "./\$PACKAGE_TARBALL" --provenance --access public
 `.trimEnd();
 
 const ROOT_KEYS = ["concurrency", "jobs", "name", "on", "permissions"];
@@ -631,6 +631,18 @@ describe("trusted npm release workflow contract", () => {
         step.run = String(step.run).replace(
           "node --input-type=module <<'NODE'",
           "node --input-type=module <<'NODE' || true",
+        );
+      },
+    ],
+    [
+      "publish tarball without ./ local-path prefix (npm GitHub shorthand risk)",
+      (root: JsonObject) => {
+        const publish = asObject(asObject(root.jobs, "jobs").publish, "publish");
+        const step = asObject(asArray(publish.steps, "steps")[2], "publish step");
+        // Strip ./ prefix from npm publish argument to simulate npm 11 GitHub shorthand ambiguity
+        step.run = String(step.run).replace(
+          './$PACKAGE_TARBALL',
+          '$PACKAGE_TARBALL',
         );
       },
     ],
