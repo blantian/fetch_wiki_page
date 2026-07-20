@@ -670,7 +670,7 @@ describe("verify-release-source CLI entrypoint", () => {
   test("exits 0 for valid RELEASE_TAG", () => {
     execFileSync("node", [script], {
       cwd: projectRoot,
-      env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+      env: { ...process.env, RELEASE_TAG: "v0.1.0" },
       stdio: "pipe",
     });
   });
@@ -767,7 +767,7 @@ describe("verify-release-artifact CLI entrypoint", () => {
   test("exits 0 for valid tgz with correct RELEASE_TAG", () => {
     execFileSync("node", [script], {
       cwd: projectRoot,
-      env: { ...process.env, RELEASE_TAG: "v0.2.0", PACKAGE_TARBALL: tgzPath },
+      env: { ...process.env, RELEASE_TAG: "v0.1.0", PACKAGE_TARBALL: tgzPath },
       stdio: "pipe",
     });
   });
