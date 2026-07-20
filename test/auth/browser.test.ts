@@ -57,6 +57,7 @@ describe("PlaywrightBrowserBackend", () => {
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     const session = await backend.open("/tmp/profile", { headless: false });
     expect(fake.launchOptions).toMatchObject({ channel: "chrome", headless: false });
+    expect(fake.launchOptions.args).toEqual(["--restore-last-session"]);
     expect(fake.gotoUrl).toBe("https://wiki.imgo.tv");
     await session.close();
     expect(fake.contextCloseCount).toBe(1);
@@ -68,6 +69,7 @@ describe("PlaywrightBrowserBackend", () => {
     const backend = new PlaywrightBrowserBackend(() => fake.playwright);
     const session = await backend.open("/tmp/profile", { headless: true });
     expect(fake.launchOptions).toMatchObject({ channel: "chrome", headless: true });
+    expect(fake.launchOptions.args).toEqual(["--restore-last-session"]);
     expect(fake.gotoUrl).toBe("");
     await session.close();
   });

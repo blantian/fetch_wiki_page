@@ -73,6 +73,7 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
       context = await pw.chromium.launchPersistentContext(profileDir, {
         channel: "chrome",
         headless: options.headless,
+        args: ["--restore-last-session"],
         ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
       });
     } catch (e: any) {
