@@ -3,8 +3,8 @@
  * 仅支持 macOS——其他平台在 defaultProfileDir 中抛出 UnsupportedPlatformError。
  */
 
-import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir, platform } from "node:os";
+import { chmod, lstat, mkdir, rm, writeFile } from "node:fs/promises";
+import { homedir, type } from "node:os";
 import { join } from "node:path";
 import { UnsafeProfileError, UnsupportedPlatformError } from "./models.js";
 
@@ -16,12 +16,14 @@ export const PROFILE_MARKER = ".confluence-wiki-mcp-profile";
 
 /**
  * 返回 macOS 专用托管 Profile 目录路径。
- * 生产环境零参数调用，自动从 node:os 获取 platform 和 homedir；
- * 测试可注入显式参数。
+ * 生产环境零参数调用，自动从 node:os 获取 type() 和 homedir()；
+ * 测试可注入显式参数（如 "Darwin"）。
+ * node:os.type() 返回 "Darwin"，platform() 返回 "darwin"（小写），
+ * 因此零参数回退使用 type() 以匹配既有的 "Darwin" 约定。
  * 非 Darwin 平台抛出 UnsupportedPlatformError。
  */
 export function defaultProfileDir(system?: string, home?: string): string {
-  const resolvedSystem = system ?? platform();
+  const resolvedSystem = system ?? type();
   if (resolvedSystem !== "Darwin") {
     throw new UnsupportedPlatformError(
       "Managed profile is supported on macOS only."
@@ -102,7 +104,8 @@ export async function ensureOwnedProfile(profileDir: string): Promise<void> {
           `Directory exists but is not an owned profile: ${profileDir}`
         );
       }
-      // 已拥有目录，标记存在——幂等返回，不修改权限
+      // 已拥有目录，标记存在——强制绑定 0700 后幂等返回
+      await chmod(profileDir, 0o700);
       return;
     }
     // 路径存在但不是目录（如普通文件）——拒绝

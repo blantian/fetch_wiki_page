@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, lstat, readFile, rm, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, lstat, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   PROFILE_MARKER,
   defaultProfileDir,
@@ -16,12 +16,14 @@ import {
 } from "../../src/auth/models.js";
 
 // Mock node:os for zero-arg defaultProfileDir test.
+// platform() returns "darwin" (lowercase), type() returns "Darwin" — API-accurate.
 // All other exports (tmpdir, etc.) pass through to the real implementation.
 vi.mock("node:os", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:os")>();
   return {
     ...actual,
-    platform: () => "Darwin",
+    platform: () => "darwin",
+    type: () => "Darwin",
     homedir: () => "/Users/testuser",
   };
 });
@@ -38,8 +40,8 @@ describe("defaultProfileDir", () => {
     expect(() => defaultProfileDir("Windows", "C:\\Users\\tester")).toThrow(UnsupportedPlatformError);
   });
 
-  it("falls back to node:os platform() and homedir() when called with no arguments", () => {
-    // vi.mock is hoisted — platform() returns "Darwin", homedir() returns "/Users/testuser"
+  it("falls back to node:os type() and homedir() when called with no arguments", () => {
+    // vi.mock is hoisted — type() returns "Darwin", homedir() returns "/Users/testuser"
     expect(defaultProfileDir()).toBe(
       "/Users/testuser/Library/Application Support/confluence-wiki-mcp/browser-profile"
     );
@@ -71,6 +73,22 @@ describe("ensureOwnedProfile", () => {
       await ensureOwnedProfile(profile);
       await ensureOwnedProfile(profile); // second call should not throw
       expect(await readFile(join(profile, PROFILE_MARKER), "utf8")).toBe("");
+    } finally {
+      await removeOwnedProfile(profile).catch(() => {});
+    }
+  });
+
+  it("enforces 0700 on an existing owned directory with drifted permissions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wiki-auth-"));
+    const profile = join(root, "profile");
+    try {
+      await ensureOwnedProfile(profile);
+      // Simulate permission drift away from 0700
+      await chmod(profile, 0o755);
+      expect((await lstat(profile)).mode & 0o777).toBe(0o755);
+      // Second call must restore binding 0700
+      await ensureOwnedProfile(profile);
+      expect((await lstat(profile)).mode & 0o777).toBe(0o700);
     } finally {
       await removeOwnedProfile(profile).catch(() => {});
     }
