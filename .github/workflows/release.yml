@@ -1,24 +1,24 @@
 name: Publish npm package
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
-  group: npm-${{ github.event.release.tag_name }}
+  group: npm-v0.4.0
   cancel-in-progress: false
 
 jobs:
   build:
     name: Build release package
-    runs-on: macos-latest
+    if: github.ref == 'refs/heads/main' && github.repository == 'blantian/fetch_wiki_page'
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: 58d957dfe8b6065bc421f2cbc172c56af412144f
           persist-credentials: false
 
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -29,7 +29,7 @@ jobs:
 
       - name: Verify release identity and versions
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: v0.4.0
         run: node scripts/verify-release-source.mjs
 
       - name: Install dependencies
@@ -49,7 +49,7 @@ jobs:
 
       - name: Verify packed release artifact
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: v0.4.0
         run: |
           fail() {
             printf '%s\n' 'Release artifact verification failed.' >&2
@@ -93,7 +93,7 @@ jobs:
 
       - name: Verify and publish exact package artifact
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: v0.4.0
         run: |
           fail() {
             printf '%s\n' 'Release artifact verification failed.' >&2
