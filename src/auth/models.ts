@@ -23,7 +23,7 @@ export type AuthState =
 export interface AuthSnapshot {
   status: AuthState;
   authenticated: boolean;
-  source: "managed_browser" | AuthState;
+  source: "main_chrome" | "token" | "managed_browser" | AuthState;
   cookieNames: string[];
   sessionId?: string;
   message?: string;
@@ -35,7 +35,8 @@ export interface AuthSnapshot {
  */
 export interface CookieInfo {
   cookie: string;
-  source: "managed_browser";
+  authorization?: string;
+  source: "token" | "managed_browser";
   cookieNames: string[];
 }
 

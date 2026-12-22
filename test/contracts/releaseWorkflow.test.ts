@@ -682,7 +682,7 @@ describe("verify-release-source CLI entrypoint", () => {
   test("exits 0 for valid RELEASE_TAG", () => {
     execFileSync("node", [script], {
       cwd: projectRoot,
-      env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+      env: { ...process.env, RELEASE_TAG: "v0.3.0" },
       stdio: "pipe",
     });
   });
@@ -716,7 +716,7 @@ describe("verify-release-source CLI entrypoint", () => {
       expect(String(err.stderr)).toContain("Release artifact verification failed.");
       // Must not leak internal details (version, tag value)
       expect(String(err.stderr)).not.toContain("v9.9.9");
-      expect(String(err.stderr)).not.toContain("0.2.0");
+      expect(String(err.stderr)).not.toContain("0.3.0");
     }
   });
 
@@ -725,7 +725,7 @@ describe("verify-release-source CLI entrypoint", () => {
     try {
       execFileSync("node", [script], {
         cwd: dir,
-        env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+        env: { ...process.env, RELEASE_TAG: "v0.3.0" },
         stdio: "pipe",
       });
       throw new Error("should have exited non-zero");
@@ -745,7 +745,7 @@ describe("verify-release-source CLI entrypoint", () => {
     try {
       execFileSync("node", [script], {
         cwd: dir,
-        env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+        env: { ...process.env, RELEASE_TAG: "v0.3.0" },
         stdio: "pipe",
       });
       throw new Error("should have exited non-zero");
@@ -779,7 +779,7 @@ describe("verify-release-artifact CLI entrypoint", () => {
   test("exits 0 for valid tgz with correct RELEASE_TAG", () => {
     execFileSync("node", [script], {
       cwd: projectRoot,
-      env: { ...process.env, RELEASE_TAG: "v0.2.0", PACKAGE_TARBALL: tgzPath },
+      env: { ...process.env, RELEASE_TAG: "v0.3.0", PACKAGE_TARBALL: tgzPath },
       stdio: "pipe",
     });
   });
@@ -788,7 +788,7 @@ describe("verify-release-artifact CLI entrypoint", () => {
     try {
       execFileSync("node", [script], {
         cwd: projectRoot,
-        env: { ...process.env, RELEASE_TAG: "v0.2.0" },
+        env: { ...process.env, RELEASE_TAG: "v0.3.0" },
         stdio: "pipe",
       });
       throw new Error("should have exited non-zero");
@@ -803,7 +803,7 @@ describe("verify-release-artifact CLI entrypoint", () => {
     try {
       execFileSync("node", [script], {
         cwd: projectRoot,
-        env: { ...process.env, PACKAGE_TARBALL: tgzPath },
+        env: { ...envWithout("RELEASE_TAG"), PACKAGE_TARBALL: tgzPath },
         stdio: "pipe",
       });
       throw new Error("should have exited non-zero");
@@ -834,7 +834,7 @@ describe("verify-release-artifact CLI entrypoint", () => {
     try {
       execFileSync("node", [script], {
         cwd: projectRoot,
-        env: { ...process.env, RELEASE_TAG: "v0.2.0", PACKAGE_TARBALL: "/nonexistent/path.tgz" },
+        env: { ...process.env, RELEASE_TAG: "v0.3.0", PACKAGE_TARBALL: "/nonexistent/path.tgz" },
         stdio: "pipe",
       });
       throw new Error("should have exited non-zero");

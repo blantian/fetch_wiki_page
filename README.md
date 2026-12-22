@@ -11,7 +11,7 @@
 - 获取页面附件、评论、引用和资源列表
 - 聚合获取完整需求证据包（上下文、评论、引用、资产）
 - 托管 Chrome Profile 自动登录，无需手动复制 Cookie
-- Cookie 凭据值仅作为 HTTPS Cookie 请求头附加到精确源 `https://wiki.imgo.tv`（含同源重定向），永不进入日志、错误信息、认证状态/快照或 MCP 响应
+- 独立托管模式的 Cookie 凭据值仅作为 HTTPS Cookie 请求头附加到当前站点的精确源和部署路径（含同源重定向），永不进入日志、错误信息、认证状态/快照或 MCP 响应
 
 ## 系统要求
 
@@ -62,6 +62,9 @@ confluence-wiki-mcp auth logout --confirm
 
 | 工具 | 说明 |
 |---|---|
+| `wiki_list_sites` | 返回已登记站点与默认站点 |
+| `wiki_probe_site` | 匿名探测部署根地址，传入 `register=true` 登记已识别站点 |
+| `wiki_set_default_site` | 按 `baseUrl` 选择已登记的默认站点 |
 | `fetch_wiki_page` | 获取指定 Confluence Wiki 页面并返回 Markdown、HTML 或纯文本正文 |
 | `search_wiki` | 按关键词检索 Confluence Wiki，返回标题、pageId 和页面 URL |
 | `get_wiki_attachments` | 列出指定 Confluence 页面附件，适合查找原型图、截图等文件 |
@@ -70,11 +73,28 @@ confluence-wiki-mcp auth logout --confirm
 | `get_wiki_comments` | 获取 Confluence 页面评论列表，返回评论正文、作者、时间和 evidence signals |
 | `get_wiki_references` | 获取 Wiki 页面引用的其他页面链接，可选抓取被引用页面的标题和摘要 |
 | `get_wiki_assets` | 列出 Wiki 页面的内嵌图片和附件，返回 URL、媒体类型和文件大小 |
-| `download_wiki_asset` | 下载 Wiki 附件或图片到本地目录。仅支持 wiki.imgo.tv 域名 |
+| `download_wiki_asset` | 下载 Wiki 附件或图片到本地目录。仅支持当前站点 |
 | `get_wiki_requirement_bundle` | 聚合获取 Wiki 页面的完整 evidence bundle：上下文、评论、引用、资产和权限问题 |
-| `wiki_auth_login` | 打开专属 Chrome Profile 进行交互式 Wiki 登录 |
+| `wiki_auth_login` | 优先检查已授权的主 Chrome 标签，未登录时引导登录 |
 | `wiki_auth_status` | 探测并报告托管认证状态，不返回凭据值 |
-| `wiki_auth_logout` | 登出并删除托管 Profile，需要 `confirm=true` 确认 |
+| `wiki_auth_logout` | 解除主 Chrome 来源授权或删除托管 Profile，需要 `confirm=true` 确认 |
+
+### 多站点接入
+
+使用部署根地址，保留非标准端口及上下文路径，例如 `https://example.org:8443/confluence` 或 `https://example.atlassian.net/wiki`。仅对用户明确指定的可信地址调用探测和登录。
+
+1. 调用 `wiki_probe_site({"baseUrl":"https://example.org/confluence","register":true})`。若匿名探测被 SSO 拦截，可直接调用 HTTPS 登录。
+2. 用相同的 `baseUrl` 调用 `wiki_auth_login` 和 `wiki_auth_status`。主 Chrome 模式支持 HTTP 和 HTTPS。独立托管模式对 HTTP 站点仅匿名读取，状态为 `anonymous_only`。
+3. 页面和下载链接匹配已登记的最长部署路径。搜索及仅提供 pageId 的工具传入 `baseUrl` 或使用默认站点。站点和默认值跨进程保存。CLI 认证命令仍管理原始兼容站点。
+4. 可选地通过进程环境 `CONFLUENCE_AUTH_HEADERS` 注入 JSON 对象，键为不带尾斜杠的 HTTPS 部署根地址，值为 Basic 或 Bearer 授权头。适用于支持该地址直接调用的 API Token、PAT 或已有访问令牌。不要在对话、命令历史或仓库中填写密钥。登出只会停用本进程的令牌，重启前应移除配置。未实现 OAuth 授权码交换和刷新。
+
+### 主 Chrome 接入
+
+1. 全局安装后运行 `node "$(npm root -g)/confluence-wiki-mcp-server/scripts/install-chrome-host.mjs"`，记下输出的扩展目录。使用源码时在 macOS 仓库运行 `npm run build` 和 `node scripts/install-chrome-host.mjs`。后者在 Chrome NativeMessagingHosts 注册本地启动脚本和仅匹配此扩展 ID 的清单。移动项目或更换 Node 路径后重新注册。
+2. 在主 Chrome 打开 `chrome://extensions/`，打开开发者模式并加载安装脚本输出的 `chrome-extension` 目录。在可信 Wiki 标签页通过拼图菜单点击 Confluence MCP，出现 ON 后调用登录。关闭标签、重启浏览器或跨站跳转后可能需要重新点击。卸载时移除扩展和 NativeMessagingHosts 下 cn.illjj.confluence_mcp 及其 .json 文件。
+3. 本机注册主机后重启 MCP，自动优先使用主 Chrome，显式令牌配置优先。可设置 `CONFLUENCE_BROWSER=main` 强制主 Chrome，或 `managed` 使用旧托管模式。主 Chrome 不可用时不会自动切换到独立浏览器。
+4. 扩展使用 activeTab 和隔离脚本，浏览器自行发送同源请求。授权范围为所选标签的来源，同源不同路径共享 Chrome 网站会话。HTTP 会明文传输浏览器凭据。扩展没有 Cookie 权限。仅在可信网络中授权。当前单个响应最大 16 MiB，不自动跟随内容重定向。
+5. 登录返回 pending 时在主浏览器完成认证后重试。主浏览器模式的 logout 只解除本地来源关联，不退出网站。需完全撤销 activeTab 权限时关闭已授权标签。
 
 ## 使用规范
 
@@ -82,9 +102,9 @@ confluence-wiki-mcp auth logout --confirm
 - `wiki_health_check` 为本地检查，不访问网络，不探测服务端。
 - `wiki_auth_status` 可主动探测 Profile 状态，但返回的快照永远不含凭据值。
 - 登出必须调用 `wiki_auth_logout` 并传 `confirm=true`，或 CLI `--confirm`，仅删除托管的标记 Profile。
-- 所有请求（含重定向）仅允许 `https://wiki.imgo.tv` 精确源，拒绝其他源。
-- 401/403 响应会自动标记认证失效，提示运行 `confluence-wiki-mcp auth login`。
-- 托管 Chrome Profile 仅存在于本地 `~/Library/Application Support/confluence-wiki-mcp/browser-profile`；认证凭据从不通过 MCP 网络传输。
+- 所有请求（含重定向）仅允许当前部署路径及精确源。兼容默认站点为 `https://wiki.imgo.tv`，同样限制精确源。
+- 主 Chrome 遇到 401 会重新检查身份，403 提示权限不足。独立托管模式下 401/403 提示运行 `confluence-wiki-mcp auth login`。
+- 托管 Chrome Profile 位于本地 `~/Library/Application Support/confluence-wiki-mcp/browser-profile`，新增站点使用独立哈希后缀；认证凭据从不通过 MCP 网络传输。
 
 ## 常见错误
 
@@ -114,7 +134,7 @@ npm pack --dry-run
 
 ### npm Trusted Publishing 前置条件
 
-正式发布使用 `release.yml` 工作流通过 OIDC Trusted Publishing 发布到 npm，附带 provenance 证明。以下前置条件全部完成并验证通过之前，Trusted Publisher 引导发布和 v0.2.0 版本必须视为未完成。首次发布前需满足：
+正式发布使用 `release.yml` 工作流通过 OIDC Trusted Publishing 发布到 npm，附带 provenance 证明。以 v0.2.0 为例，首次配置流程如下。每次发布均须核对 npm 上的目标版本，否则视为未完成：
 
 1. 创建公开 GitHub 仓库，推送默认分支，确保 `.github/workflows/release.yml` 已包含在仓库中。
 2. 使用可控的临时凭据发布一个受审计的启动包（如 `0.1.0`），该启动包发布不创建 GitHub Release。

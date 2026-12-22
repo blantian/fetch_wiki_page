@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Confluence MCP",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmOhZMP/fBarcOyJGbWPTK/FQAZN4bCrjisNItvNnPCag8odvCHJ5budFW7hDYzL7E0y8QsCwPBVzNzJ/vAABjyMif2KursdMvCun/h24OHqhKsnL3MYQXRanhzKn4VRwAEI5KypMvllTrbbVN8gcsToa2mk/Zw3xGGRb2i6PtGC2PpVpzAbT7V8KCSGsH9TcRSqeqlNW5u+hldeXk0HFUuAvwTYF9adyQVM6sR8ogPoTCgG5WTwESViygDiZxwqdj8IZguvOpg4d5msOu0LCjTi9iRBB0A3sPPkMrMfYiqoBcf6sEe6fFARfMWES39hP89tSFRj0UaDwmltuPfFckQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "授权当前 Wiki 标签给本地 MCP"
+  }
+}

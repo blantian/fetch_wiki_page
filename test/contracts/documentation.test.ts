@@ -16,6 +16,7 @@ const EXPECTED_HEADINGS = [
 ] as const;
 
 const ALL_TOOLS = [
+  "wiki_list_sites", "wiki_probe_site", "wiki_set_default_site",
   "fetch_wiki_page",
   "search_wiki",
   "get_wiki_attachments",
@@ -179,10 +180,10 @@ describe("README contract", () => {
     expect(jsonCount).toBe(1);
   });
 
-  test("tool table has exactly 13 tools in production order with no extras or duplicates", () => {
+  test("tool table has exactly 16 tools in production order with no extras or duplicates", () => {
     const tools = parseToolTable(readmeText);
     expect(tools).toEqual([...ALL_TOOLS]);
-    expect(tools).toHaveLength(13);
+    expect(tools).toHaveLength(16);
   });
 
   test("auth state table has exactly 10 states in AuthState order", () => {
@@ -316,7 +317,7 @@ describe("README contract parsers reject invalid content", () => {
     const fake = makeReadmeWithToolTable(extra);
     const tools = parseToolTable(fake);
     expect(tools).not.toEqual([...ALL_TOOLS]);
-    expect(tools).toHaveLength(14);
+    expect(tools).toHaveLength(ALL_TOOLS.length + 1);
   });
 
   test("parseToolTable rejects duplicate tool", () => {
@@ -332,7 +333,7 @@ describe("README contract parsers reject invalid content", () => {
     const fake = makeReadmeWithToolTable(missing);
     const tools = parseToolTable(fake);
     expect(tools).not.toEqual([...ALL_TOOLS]);
-    expect(tools).toHaveLength(12);
+    expect(tools).toHaveLength(ALL_TOOLS.length - 1);
   });
 
   test("parseStateTable rejects missing state", () => {

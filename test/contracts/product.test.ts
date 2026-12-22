@@ -6,13 +6,13 @@ function readJson(path: string): Record<string, any> {
 }
 
 describe("published product contract", () => {
-  test("keeps npm, lockfile, and MCP Registry identity at version 0.2.0", () => {
+  test("keeps npm, lockfile, and MCP Registry identity at version 0.3.0", () => {
     const pkg = readJson("package.json");
     const lock = readJson("package-lock.json");
     const server = readJson("server.json");
 
     expect(pkg.name).toBe("confluence-wiki-mcp-server");
-    expect(pkg.version).toBe("0.2.0");
+    expect(pkg.version).toBe("0.3.0");
     expect(lock.name).toBe(pkg.name);
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages[""].name).toBe(pkg.name);
@@ -56,6 +56,9 @@ describe("published product contract", () => {
     expect(pkg.files).toEqual([
       "dist/**/*.js",
       "dist/**/*.d.ts",
+      "chrome-extension/manifest.json",
+      "chrome-extension/worker.js",
+      "scripts/install-chrome-host.mjs",
       "README.md",
       "LICENSE",
       "server.json",

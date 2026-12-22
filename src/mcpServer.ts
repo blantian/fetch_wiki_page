@@ -7,11 +7,21 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 
-import { getManagedAuth, type ManagedBrowserAuth } from "./auth/manager.js";
+import { MainChrome, ChromeError } from "./mainChrome.js";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { SiteRegistry, siteKey, probeSite } from "./sites.js";
+import { normalizeSite } from "./wikiUrl.js";
+import { defaultProfileDir } from "./auth/profile.js";
+import { HttpSessionValidator } from "./auth/validator.js";
+import { TokenAuth } from "./auth/token.js";
+import { getManagedAuth, ManagedBrowserAuth } from "./auth/manager.js";
 import type { AuthResolver, AuthSnapshot } from "./auth/models.js";
 import { createShutdownCoordinator, type ShutdownCoordinator } from "./cli.js";
 import { ConfluenceClient, toStructuredError, WIKI_BASE_URL } from "./confluence.js";
-import { WikiHttpClient } from "./httpClient.js";
+import { AuthRequiredError } from "./auth/models.js";
+import { WikiHttpClient, WikiHttpError } from "./httpClient.js";
 
 const TOOL_NAMES = [
   "fetch_wiki_page",
@@ -26,7 +36,7 @@ const TOOL_NAMES = [
   "get_wiki_requirement_bundle",
   "wiki_auth_login",
   "wiki_auth_status",
-  "wiki_auth_logout"
+  "wiki_auth_logout", "wiki_list_sites", "wiki_set_default_site", "wiki_probe_site"
 ] as const;
 
 export type McpAuth = Pick<
@@ -124,15 +134,43 @@ export async function connectStdioRuntime(
 export function createProductionMcpRuntime(
   overrides: Partial<ProductionMcpFactories> = {}
 ): ProductionMcpRuntime {
-  const auth = (overrides.getAuth ?? getManagedAuth)();
-  const http = (overrides.createHttpClient ?? ((resolver) => new WikiHttpClient(resolver)))(auth);
+  const sites = new SiteRegistry();
+  const ownsLegacy = (url: URL) => sites.owns(WIKI_BASE_URL, url);
+  const auth = overrides.getAuth ? overrides.getAuth() : getManagedAuth({
+    validator: new HttpSessionValidator(undefined, 10000, 5, WIKI_BASE_URL, undefined, ownsLegacy)
+  });
+  const http = (overrides.createHttpClient ?? ((resolver) => new WikiHttpClient(resolver, { owns: ownsLegacy })))(auth);
   const contentClient = (
     overrides.createContentClient ?? ((client) => new ConfluenceClient(client))
   )(http);
-  const server = createMcpServer({ auth, contentClient });
+  const mainChrome = !overrides.getAuth && process.env.CONFLUENCE_BROWSER !== "managed" &&
+    (process.env.CONFLUENCE_BROWSER === "main" || existsSync(join(homedir(),
+      "Library/Application Support/Google/Chrome/NativeMessagingHosts/cn.illjj.confluence_mcp.json")));
+  const chromeSessions = new Map<string,MainChrome>();
+  const sessions = new Map<string, ManagedBrowserAuth | TokenAuth>();
+  const tokens = JSON.parse(process.env.CONFLUENCE_AUTH_HEADERS ?? "{}") as Record<string,string>;
+  const server = createMcpServer({ auth, contentClient }, base => {
+    if (mainChrome && !tokens[base]) {
+      const browser = chromeSessions.get(base) ?? new MainChrome(base);
+      chromeSessions.set(base,browser);
+      return {auth:browser,contentClient:new ConfluenceClient(browser)};
+    }
+    if (base === WIKI_BASE_URL && !tokens[base]) return { auth, contentClient };
+    const owns = (url: URL) => sites.owns(base, url);
+    let session = sessions.get(base);
+    if (!session) {
+      session = tokens[base] ? new TokenAuth(base, tokens[base], owns) : new ManagedBrowserAuth({
+        baseUrl: base, validator: new HttpSessionValidator(undefined, 10000, 5, base, undefined, owns),
+        profileDir: defaultProfileDir() + "-" + siteKey(base)
+      });
+      sessions.set(base, session);
+    }
+    const http = new WikiHttpClient(session, { baseUrl: base, owns });
+    return { auth: session, contentClient: new ConfluenceClient(http) };
+  }, sites, mainChrome);
   const shutdown = createShutdownCoordinator({
     stopIngress: () => server.close(),
-    shutdownAuth: () => auth.shutdown(),
+    shutdownAuth: async () => { await Promise.all([auth, ...sessions.values()].map(s => s.shutdown())); },
   });
   const previousOnClose = server.onclose;
   server.onclose = () => {
@@ -234,12 +272,12 @@ const authStatusSchema = z.object({}).strict();
 const authLogoutSchema = z.object({ confirm: z.boolean().default(false) }).strict();
 const AUTH_TOOL_NAMES = new Set(["wiki_auth_login", "wiki_auth_status", "wiki_auth_logout"]);
 
-export function createMcpServer({ auth, contentClient }: McpServerDeps): Server {
+export function createMcpServer(defaults: McpServerDeps, resolve?: (base: string) => McpServerDeps, sites = new SiteRegistry(), mainChrome = false): Server {
 
   const server = new Server(
     {
       name: "confluence-wiki-mcp-server",
-      version: "0.2.0"
+      version: "0.3.0"
     },
     {
       capabilities: {
@@ -250,6 +288,10 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
+      { name: "wiki_list_sites", description: "列出已登记站点和默认地址", inputSchema: { type: "object", properties: {} } },
+      { name: "wiki_probe_site", description: "匿名检测用户指定的 Confluence 部署根地址。register=true 时登记已识别站点，探测不使用浏览器凭据。",
+        inputSchema: { type: "object", properties: { register: { type: "boolean" } }, required: ["baseUrl"] } },
+      { name: "wiki_set_default_site", description: "选择已登记站点作为默认地址", inputSchema: { type: "object", properties: {}, required: ["baseUrl"] } },
       {
         name: "fetch_wiki_page",
         description: "获取指定 Confluence Wiki 页面并返回 Markdown、HTML 或纯文本正文。",
@@ -376,7 +418,7 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
       },
       {
         name: "download_wiki_asset",
-        description: "下载 Wiki 附件或图片到本地目录。仅支持 wiki.imgo.tv 域名。",
+        description: "下载 Wiki 附件或图片到本地目录。仅支持当前站点。",
         inputSchema: {
           type: "object",
           properties: {
@@ -403,7 +445,7 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
       },
       {
         name: "wiki_auth_login",
-        description: "打开专属 Chrome Profile 进行交互式 Wiki 登录。",
+        description: "传入部署根地址，主 Chrome 模式优先复用已授权标签，匿名时打开登录页。HTTP 会由浏览器明文传输会话。",
         inputSchema: {
           type: "object",
           properties: {},
@@ -421,7 +463,7 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
       },
       {
         name: "wiki_auth_logout",
-        description: "登出并删除托管 Profile，需要 confirm=true 确认。",
+        description: "主 Chrome 模式解除来源授权，托管模式删除托管 Profile。需要 confirm=true。",
         inputSchema: {
           type: "object",
           properties: {
@@ -430,13 +472,54 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
           additionalProperties: false
         }
       }
-    ]
+    ].map(tool => ({
+      ...tool, inputSchema: { ...tool.inputSchema, type: "object" as const,
+        properties: { ...tool.inputSchema.properties, ...(tool.name === "wiki_list_sites" ? {} : {
+          baseUrl: { type: "string", description: "Confluence 部署根地址（含子路径）。省略时按 URL 或默认站点选择。" }
+        }) }
+      }
+    }))
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
+    const { name, arguments: params } = request.params;
+    const { baseUrl, ...args } = params ?? {};
+    let base: string;
+    try {
+      if (name === "wiki_list_sites") return jsonToolResult({ sites: sites.list(), defaultSite: sites.select() });
+      const explicit = baseUrl === undefined ? undefined : normalizeSite(z.string().parse(baseUrl));
+      if (name === "wiki_probe_site") {
+        if (!explicit) throw new Error();
+        const result = await probeSite(explicit).catch(() => undefined);
+        if (!result) return jsonToolResult({
+          baseUrl: explicit, error: "匿名探测失败，请检查网络、部署路径及 TLS 连接。未发送任何认证信息。"
+        }, true);
+        if (args.register === true && result.confluence) sites.add(explicit);
+        return jsonToolResult(result);
+      }
+      if (name === "wiki_set_default_site") {
+        if (!explicit) throw new Error();
+        sites.setDefault(explicit);
+        return jsonToolResult({ defaultSite: explicit });
+      }
+      if (name === "wiki_auth_login" && explicit) {
+        authLoginSchema.parse(args);
+        if (mainChrome || explicit.startsWith("https://")) sites.add(explicit);
+        base = explicit;
+      } else {
+        base = sites.select(explicit, z.string().optional().parse(args.url));
+      }
+    } catch {
+      return jsonToolResult({error: "请检查站点地址、网络和参数，先用 wiki_probe_site 探测并登记，确保 URL 与站点一致。"}, true);
+    }
+    if (!mainChrome && base.startsWith("http:") && AUTH_TOOL_NAMES.has(name)) {
+      return jsonToolResult({ baseUrl: base, authenticated: false, status: "anonymous_only",
+        message: "HTTP 仅支持匿名访问，登录请提供 HTTPS 地址。" }, name === "wiki_auth_login");
+    }
 
     try {
+      if (!resolve && base !== WIKI_BASE_URL) throw new Error("Site unavailable");
+      const { auth, contentClient } = resolve ? resolve(base) : defaults;
       if (name === "fetch_wiki_page") {
         const input = fetchWikiPageSchema.parse(args ?? {});
         return jsonToolResult(await contentClient.fetchWikiPage(input));
@@ -453,7 +536,7 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
       }
 
       if (name === "wiki_health_check") {
-        return jsonToolResult(wikiHealthPayload(auth.statusNow()));
+        return jsonToolResult({ ...wikiHealthPayload(auth.statusNow()), baseUrl: base });
       }
 
       if (name === "get_wiki_page_context") {
@@ -503,6 +586,10 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
 
       return jsonToolResult({ error: `未知工具：${name}` }, true);
     } catch (error) {
+      if (error instanceof ChromeError) return jsonToolResult({baseUrl:base,error:error.message},true);
+      if (mainChrome && error instanceof WikiHttpError && error.status===403) {
+        return jsonToolResult({baseUrl:base,error:"当前账号无权读取该资源。"},true);
+      }
       if (AUTH_TOOL_NAMES.has(name)) {
         return jsonToolResult(
           error instanceof z.ZodError
@@ -510,6 +597,10 @@ export function createMcpServer({ auth, contentClient }: McpServerDeps): Server 
             : { error: "Authentication operation failed." },
           true
         );
+      }
+      if (error instanceof AuthRequiredError || (error instanceof WikiHttpError && [401,403].includes(error.status))) {
+        if (base.startsWith("http:")) return jsonToolResult({ error: "该资源不允许匿名访问。HTTP 禁止发送凭据，请提供 HTTPS 部署地址。", baseUrl: base }, true);
+        if (base !== WIKI_BASE_URL) return jsonToolResult({ error: "请检查访问权限，或使用此 baseUrl 调用 wiki_auth_login。", baseUrl: base }, true);
       }
       const payload =
         error instanceof z.ZodError

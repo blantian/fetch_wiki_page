@@ -13,7 +13,7 @@ import {
 } from "./models.js";
 
 /** 合法的 Wiki Cookie 域名白名单。 */
-const WIKI_DOMAINS = new Set(["wiki.imgo.tv", ".wiki.imgo.tv"]);
+import { WIKI_BASE_URL } from "../wikiUrl.js";
 
 /** 托管 Profile 的包标记文件名。 */
 export const PROFILE_MARKER = ".confluence-wiki-mcp-profile";
@@ -196,16 +196,16 @@ function normalizeDomain(raw: string): string {
 }
 
 /**
- * 仅返回域名在 WIKI_DOMAINS 白名单中的 Cookie。
+ * 仅返回域名在 当前站点 白名单中的 Cookie。
  * 外部域名（如 example.com）被过滤，防止凭据泄露。
  */
 export function filterWikiCookies(
-  cookies: Array<{ name: string; value: string; domain: string }>
+  cookies: Array<{ name: string; value: string; domain: string }>, hostname = new URL(WIKI_BASE_URL).hostname
 ): Array<{ name: string; value: string; domain: string }> {
   return cookies.filter((c) => {
     const domain = (c.domain ?? "").trim();
     if (!domain) return false;
-    return WIKI_DOMAINS.has(normalizeDomain(domain));
+    return [hostname, "." + hostname].includes(normalizeDomain(domain));
   });
 }
 

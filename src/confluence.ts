@@ -13,7 +13,7 @@ import {
   type WikiInlineImage,
   type WikiLink
 } from "./markdown.js";
-import { WIKI_BASE_URL, wikiAbsoluteUrl } from "./wikiUrl.js";
+import { inSite, restLink, WIKI_BASE_URL, wikiAbsoluteUrl } from "./wikiUrl.js";
 
 export { WIKI_BASE_URL, wikiAbsoluteUrl };
 
@@ -223,7 +223,7 @@ export function extractPageIdFromUrl(url: string): string | undefined {
 }
 
 export class ConfluenceClient {
-  constructor(private readonly http: WikiHttpClient) {}
+  constructor(private readonly http: Pick<WikiHttpClient, "baseUrl" | "getJson" | "getText" | "getBinary">, private base = http.baseUrl ?? WIKI_BASE_URL) {}
 
   async fetchWikiPage(input: FetchWikiPageInput): Promise<FetchWikiPageResult> {
     const raw = await this.fetchRawPage(input);
@@ -246,19 +246,19 @@ export class ConfluenceClient {
       typeof keywordOrInput === "string" ? { keyword: keywordOrInput, limit } : keywordOrInput;
     const cql = buildSearchCql(input);
     const resolvedLimit = input.limit ?? limit;
-    const url = `${WIKI_BASE_URL}/rest/api/content/search?cql=${encodeURIComponent(cql)}&limit=${resolvedLimit}`;
+    const url = `${this.base}/rest/api/content/search?cql=${encodeURIComponent(cql)}&limit=${resolvedLimit}`;
     const data = await this.http.getJson<ConfluenceSearchResponse>(url);
 
     return (data.results ?? []).map((item) => ({
       title: item.title,
       pageId: item.id,
       space: item.space?.key,
-      url: wikiAbsoluteUrl(item._links?.webui ?? `/pages/viewpage.action?pageId=${item.id}`)
+      url: restLink(item._links?.webui ?? `/pages/viewpage.action?pageId=${item.id}`, this.base)
     }));
   }
 
   async getWikiAttachments(pageId: string): Promise<WikiAttachment[]> {
-    const url = `${WIKI_BASE_URL}/rest/api/content/${encodeURIComponent(pageId)}/child/attachment`;
+    const url = `${this.base}/rest/api/content/${encodeURIComponent(pageId)}/child/attachment`;
     const data = await this.http.getJson<ConfluenceAttachmentResponse>(url);
 
     return (data.results ?? []).map((item) => ({
@@ -266,7 +266,7 @@ export class ConfluenceClient {
       id: item.id,
       mediaType: item.metadata?.mediaType,
       fileSize: item.extensions?.fileSize,
-      downloadUrl: item._links?.download ? wikiAbsoluteUrl(item._links.download) : undefined
+      downloadUrl: item._links?.download ? restLink(item._links.download, this.base) : undefined
     }));
   }
 
@@ -305,20 +305,20 @@ export class ConfluenceClient {
 
   async getWikiComments(pageId: string, options: { limit?: number; includeHtml?: boolean } = {}): Promise<WikiComment[]> {
     const limit = options.limit ?? 100;
-    const url = `${WIKI_BASE_URL}/rest/api/content/${encodeURIComponent(pageId)}/child/comment?expand=body.storage,body.view,version,history&limit=${limit}`;
+    const url = `${this.base}/rest/api/content/${encodeURIComponent(pageId)}/child/comment?expand=body.storage,body.view,version,history&limit=${limit}`;
     const data = await this.http.getJson<ConfluenceCommentResponse>(url);
 
     return (data.results ?? []).map((comment) => {
       const html = comment.body?.view?.value ?? comment.body?.storage?.value ?? "";
-      const evidence = extractWikiEvidence(html, `${WIKI_BASE_URL}/pages/viewpage.action?pageId=${pageId}`);
+      const evidence = extractWikiEvidence(html, `${this.base}/pages/viewpage.action?pageId=${pageId}`);
       return {
         commentId: comment.id,
         author: comment.history?.createdBy?.displayName,
         createdDate: comment.history?.createdDate,
         version: comment.version?.number,
-        markdown: htmlToMarkdown(html),
+        markdown: htmlToMarkdown(html, this.base + "/"),
         text: htmlToText(html),
-        ...(options.includeHtml ? { html: normalizeWikiHtml(html) } : {}),
+        ...(options.includeHtml ? { html: normalizeWikiHtml(html, this.base + "/") } : {}),
         signals: {
           strikethrough: evidence.strikethrough,
           uncertainKeywords: evidence.uncertainKeywords,
@@ -348,6 +348,7 @@ export class ConfluenceClient {
     return Promise.all(
       references.map(async (reference) => {
         try {
+          if (!inSite(new URL(reference.url), this.base)) return reference;
           const referenced = await this.getWikiPageContext({ pageId: reference.pageId });
           if (referenced.page.title === "没有权限" || referenced.content.text.includes("您没有查看此页面的权限")) {
             return { ...reference, status: "permission_denied" as const, title: referenced.page.title };
@@ -361,7 +362,7 @@ export class ConfluenceClient {
         } catch (error) {
           if (error instanceof WikiHttpError && error.status === 404) {
             try {
-              const htmlUrl = `${WIKI_BASE_URL}/pages/viewpage.action?pageId=${reference.pageId}`;
+              const htmlUrl = `${this.base}/pages/viewpage.action?pageId=${reference.pageId}`;
               const html = await this.http.getText(htmlUrl);
               const $ = cheerio.load(html);
               const title =
@@ -430,8 +431,8 @@ export class ConfluenceClient {
 
   async downloadWikiAsset(input: { url: string; outputDir: string }) {
     const parsed = new URL(input.url);
-    if (parsed.hostname !== "wiki.imgo.tv") {
-      throw new Error("Only wiki.imgo.tv asset URLs are supported");
+    if (!inSite(parsed, this.base)) {
+      throw new Error("Only current site asset URLs are supported");
     }
 
     const { bytes, mediaType } = await this.http.getBinary(input.url);
@@ -474,6 +475,7 @@ export class ConfluenceClient {
   }
 
   private async fetchRawPage(input: FetchWikiPageInput): Promise<RawPageResult> {
+    if (input.url && !inSite(new URL(input.url), this.base)) throw new Error("Site mismatch");
     const pageId = input.pageId ?? (input.url ? extractPageIdFromUrl(input.url) : undefined);
 
     if (!pageId && !input.url) {
@@ -487,7 +489,7 @@ export class ConfluenceClient {
         if (error instanceof WikiHttpError && (error.status === 401 || error.status === 403 || error.status === 404)) {
           throw error;
         }
-        return this.fetchByHtml(input.url ?? `${WIKI_BASE_URL}/pages/viewpage.action?pageId=${pageId}`, pageId);
+        return this.fetchByHtml(input.url ?? `${this.base}/pages/viewpage.action?pageId=${pageId}`, pageId);
       }
     }
 
@@ -495,12 +497,12 @@ export class ConfluenceClient {
   }
 
   private async fetchByRest(pageId: string): Promise<RawPageResult> {
-    const url = `${WIKI_BASE_URL}/rest/api/content/${encodeURIComponent(
+    const url = `${this.base}/rest/api/content/${encodeURIComponent(
       pageId
     )}?expand=body.storage,body.view,version,space`;
     const data = await this.http.getJson<ConfluenceContentResponse>(url);
     const html = data.body?.view?.value ?? data.body?.storage?.value ?? "";
-    const sourceUrl = wikiAbsoluteUrl(data._links?.webui ?? `/pages/viewpage.action?pageId=${pageId}`);
+    const sourceUrl = restLink(data._links?.webui ?? `/pages/viewpage.action?pageId=${pageId}`, this.base);
 
     return {
       title: data.title,

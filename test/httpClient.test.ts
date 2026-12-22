@@ -259,3 +259,22 @@ describe("WikiHttpClient", () => {
     expect(new WikiHttpClient(fakeResolver(), { timeoutMs: 0 }).timeoutMs).toBe(15000);
   });
 });
+
+it("never resolves or attaches credentials over HTTP", async () => {
+  const resolver = fakeResolver();
+  const request = vi.fn<typeof undiciFetch>(async () => new Response("public"));
+  const baseUrl = "http://intranet:8090/wiki";
+  const client = new WikiHttpClient(resolver, { baseUrl, fetch: request });
+  expect(await client.getText(baseUrl + "/index.action")).toBe("public");
+  expect(resolver.resolveCookie).not.toHaveBeenCalled();
+  expect(Object.keys(request.mock.calls[0][1]!.headers!)).not.toContain("Cookie");
+});
+
+it("blocks sibling deployment redirects before forwarding credentials", async () => {
+  const request = vi.fn<typeof undiciFetch>(async () =>
+    new Response(null, {status:302, headers:{location:"/other/page"}}));
+  const baseUrl = "https://intranet/team";
+  const client = new WikiHttpClient(fakeResolver(), { baseUrl, fetch: request });
+  await expect(client.getText(baseUrl + "/page")).rejects.toThrow("rejected");
+  expect(request).toHaveBeenCalledTimes(1);
+});

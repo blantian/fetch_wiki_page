@@ -119,12 +119,13 @@ describe("MCP managed authentication tools", () => {
         "wiki_auth_status",
         "wiki_auth_logout",
       ]);
+      const baseUrl = { type: "string", description: expect.any(String) };
       expect(authTools.map((tool) => tool.inputSchema)).toEqual([
-        { type: "object", properties: {}, additionalProperties: false },
-        { type: "object", properties: {}, additionalProperties: false },
+        { type: "object", properties: { baseUrl }, additionalProperties: false },
+        { type: "object", properties: { baseUrl }, additionalProperties: false },
         {
           type: "object",
-          properties: { confirm: { type: "boolean", default: false } },
+          properties: { baseUrl, confirm: { type: "boolean", default: false } },
           additionalProperties: false,
         },
       ]);

@@ -1,12 +1,15 @@
 {
   "name": "confluence-wiki-mcp-server",
-  "version": "0.2.0",
-  "description": "MCP stdio server for fetching Confluence Wiki pages with managed browser authentication.",
+  "version": "0.3.0",
+  "description": "MCP stdio server for fetching Confluence Wiki pages across multiple sites with main or managed Chrome authentication.",
   "type": "module",
   "main": "dist/index.js",
   "files": [
     "dist/**/*.js",
     "dist/**/*.d.ts",
+    "chrome-extension/manifest.json",
+    "chrome-extension/worker.js",
+    "scripts/install-chrome-host.mjs",
     "README.md",
     "LICENSE",
     "server.json"

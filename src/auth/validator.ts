@@ -4,11 +4,7 @@
  * 永远不在错误或日志中输出 Cookie 值。
  */
 
-/** Wiki 用户身份端点——验证 Cookie 有效性的探测 URL。 */
-const WIKI_USER_ENDPOINT = "https://wiki.imgo.tv/rest/api/user/current";
-
-/** 合法的重定向目标 origin。 */
-const WIKI_ORIGIN = "https://wiki.imgo.tv";
+import { inSite, WIKI_BASE_URL } from "../wikiUrl.js";
 
 /** macOS Chrome 常规 User-Agent 标识。 */
 const BROWSER_UA =
@@ -73,7 +69,10 @@ export class HttpSessionValidator implements SessionValidator {
   constructor(
     fetchFn?: FetchFn,
     timeoutMs: number = 10_000,
-    maxRedirects: number = 5
+    maxRedirects: number = 5,
+    private base = WIKI_BASE_URL,
+    private authorization?: string,
+    private owns?: (url: URL) => boolean
   ) {
     this.fetchFn = fetchFn ?? ((url, init) => fetch(url, init));
     this.timeoutMs = timeoutMs;
@@ -81,6 +80,7 @@ export class HttpSessionValidator implements SessionValidator {
   }
 
   async validate(cookieHeader: string, externalSignal?: AbortSignal): Promise<boolean> {
+    if (!this.base.startsWith("https://")) return false;
     const controller = new AbortController();
     const onExternalAbort = (): void => { controller.abort(); };
     if (externalSignal?.aborted) controller.abort();
@@ -90,7 +90,7 @@ export class HttpSessionValidator implements SessionValidator {
 
     try {
       const response = await this.makeRequest(
-        WIKI_USER_ENDPOINT,
+        this.base + "/rest/api/user/current",
         cookieHeader,
         0,
         controller.signal
@@ -107,7 +107,7 @@ export class HttpSessionValidator implements SessionValidator {
 
   /**
    * 发送 GET 请求，手动处理重定向链。
-   * 跨域（非 https://wiki.imgo.tv）重定向直接拒绝，不转发 Cookie。
+   * 跨域（非当前站点）重定向直接拒绝，不转发 Cookie。
    * 所有请求共享同一个 AbortSignal。
    */
   private async makeRequest(
@@ -120,12 +120,13 @@ export class HttpSessionValidator implements SessionValidator {
       throw new Error("Too many redirects");
     }
 
+    if (this.owns && !this.owns(new URL(url))) throw new Error("Site mismatch");
     const response = await this.fetchFn(url, {
       method: "GET",
       headers: {
         Accept: "application/json, text/plain, */*",
         "User-Agent": BROWSER_UA,
-        Cookie: cookieHeader,
+        ...(this.authorization ? { Authorization: this.authorization } : { Cookie: cookieHeader }),
       },
       redirect: "manual",
       signal,
@@ -156,7 +157,7 @@ export class HttpSessionValidator implements SessionValidator {
       }
 
       // 跨域保护——仅允许同源跟随
-      if (resolvedUrl.origin !== WIKI_ORIGIN) {
+      if (!inSite(resolvedUrl, this.base)) {
         // 跨域——不转发 Cookie，直接返回未认证
         await safeCancel(response, signal);
         return response;
@@ -202,7 +203,9 @@ export class HttpSessionValidator implements SessionValidator {
       return false;
     }
 
-    const username = (data as Record<string, unknown>).username;
+    const user = data as Record<string, unknown>;
+    if (user.type === "anonymous") return false;
+    const username = user.username || user.accountId;
     if (typeof username !== "string") {
       return false;
     }

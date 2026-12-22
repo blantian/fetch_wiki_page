@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { fetch as undiciFetch, type Response } from "undici";
 
 import { AuthRequiredError, type AuthResolver } from "./auth/index.js";
-import { WIKI_BASE_URL } from "./wikiUrl.js";
+import { inSite, WIKI_BASE_URL } from "./wikiUrl.js";
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const MAX_ERROR_BODY_BYTES = 300;
@@ -11,6 +11,8 @@ const REQUEST_REJECTED = "Wiki request rejected";
 const REDIRECT_FAILED = "Wiki redirect failed";
 
 export interface WikiHttpClientOptions {
+  baseUrl?: string;
+  owns?: (url: URL) => boolean;
   timeoutMs?: number;
   fetch?: typeof undiciFetch;
 }
@@ -69,13 +71,15 @@ export function userFacingHttpError(error: unknown): string {
 }
 
 export class WikiHttpClient {
+  readonly baseUrl: string;
   readonly timeoutMs: number;
   private readonly fetch: typeof undiciFetch;
 
   constructor(
     private readonly authResolver: AuthResolver,
-    options: WikiHttpClientOptions = {}
+    private options: WikiHttpClientOptions = {}
   ) {
+    this.baseUrl = options.baseUrl ?? WIKI_BASE_URL;
     this.timeoutMs = normalizeTimeoutMs(options.timeoutMs ?? timeoutFromEnv());
     this.fetch = options.fetch ?? undiciFetch;
   }
@@ -99,15 +103,19 @@ export class WikiHttpClient {
   }
 
   private async request(url: string, accept: "json" | "html"): Promise<Response> {
-    let currentUrl = requireWikiUrl(url);
-    const { cookie } = await this.authResolver.resolveCookie();
+    let currentUrl = requireWikiUrl(url, this.baseUrl);
+    const { cookie, authorization } = currentUrl.protocol === "http:"
+      ? { cookie: "", authorization: undefined } : await this.authResolver.resolveCookie();
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const headers = wikiHeaders(cookie, accept);
+    if (!cookie) delete headers.Cookie;
+    if (authorization) headers.Authorization = authorization;
     let redirectHops = 0;
 
     try {
       while (true) {
+        if (this.options.owns && !this.options.owns(currentUrl)) throw new Error(REQUEST_REJECTED);
         let response: Response;
         try {
           response = await this.fetch(currentUrl.href, {
@@ -123,7 +131,11 @@ export class WikiHttpClient {
         if (isRedirect(response.status)) {
           await discardBody(response);
           if (redirectHops >= MAX_REDIRECT_HOPS) throw new Error(REDIRECT_FAILED);
-          currentUrl = requireRedirectUrl(response, currentUrl);
+          currentUrl = requireRedirectUrl(response, currentUrl, this.baseUrl);
+          if (/\/login(?:\.action)?\/?$/i.test(currentUrl.pathname)) {
+            this.authResolver.invalidate();
+            throw new AuthRequiredError("Login required");
+          }
           redirectHops += 1;
           continue;
         }
@@ -149,17 +161,17 @@ export class WikiHttpClient {
   }
 }
 
-function requireWikiUrl(value: string): URL {
+function requireWikiUrl(value: string, base: string): URL {
   try {
     const url = new URL(value);
-    if (url.origin !== WIKI_BASE_URL) throw new Error(REQUEST_REJECTED);
+    if (!inSite(url, base)) throw new Error(REQUEST_REJECTED);
     return url;
   } catch {
     throw new Error(REQUEST_REJECTED);
   }
 }
 
-function requireRedirectUrl(response: Response, currentUrl: URL): URL {
+function requireRedirectUrl(response: Response, currentUrl: URL, base: string): URL {
   const location = response.headers.get("location");
   if (!location) throw new Error(REDIRECT_FAILED);
 
@@ -170,7 +182,7 @@ function requireRedirectUrl(response: Response, currentUrl: URL): URL {
     throw new Error(REDIRECT_FAILED);
   }
 
-  if (nextUrl.origin !== WIKI_BASE_URL) throw new Error(REQUEST_REJECTED);
+  if (!inSite(nextUrl, base)) throw new Error(REQUEST_REJECTED);
   return nextUrl;
 }
 

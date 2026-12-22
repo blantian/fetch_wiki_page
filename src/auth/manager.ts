@@ -1,5 +1,6 @@
 /** Managed browser authentication state, credential cache, and lifecycle. */
 
+import { WIKI_BASE_URL } from "../wikiUrl.js";
 import { randomUUID } from "node:crypto";
 import { type as osType } from "node:os";
 import {
@@ -44,6 +45,7 @@ interface InterruptHooks<T> {
 }
 
 export interface ManagedAuthDeps {
+  baseUrl?: string;
   backend?: BrowserBackend;
   validator?: SessionValidator;
   profileDir?: string;
@@ -119,6 +121,7 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
 }
 
 export class ManagedBrowserAuth {
+  private hostname: string;
   private readonly _backend: BrowserBackend;
   private readonly _validator: SessionValidator;
   private _profileDir: string | undefined;
@@ -148,8 +151,10 @@ export class ManagedBrowserAuth {
 
   constructor(deps: ManagedAuthDeps = {}) {
     this._system = deps.system ?? osType();
-    this._backend = deps.backend ?? new PlaywrightBrowserBackend();
-    this._validator = deps.validator ?? new HttpSessionValidator();
+    const base = deps.baseUrl ?? WIKI_BASE_URL;
+    this.hostname = new URL(base).hostname;
+    this._backend = deps.backend ?? new PlaywrightBrowserBackend(undefined, base);
+    this._validator = deps.validator ?? new HttpSessionValidator(undefined, 10000, 5, base);
     this._profileDir = deps.profileDir;
     this._defaultProfileDir = deps.defaultProfileDir ?? defaultProfileDir;
     this._timeout = deps.timeout ?? DEFAULT_TIMEOUT;
@@ -260,7 +265,7 @@ export class ManagedBrowserAuth {
             session, epoch, deadline, controller
           );
           this._assertCurrent(epoch, deadline, controller.signal);
-          const allowed = filterWikiCookies(rawCookies);
+          const allowed = filterWikiCookies(rawCookies, this.hostname);
           if (allowed.length === 0) {
             this._setStateIfCurrent(epoch, "auth_required");
             throw new AuthRequiredError(MSG_AUTH_REQUIRED);
@@ -457,7 +462,7 @@ export class ManagedBrowserAuth {
               continue;
             }
 
-            const allowed = filterWikiCookies(rawCookies);
+            const allowed = filterWikiCookies(rawCookies, this.hostname);
             if (allowed.length > 0) {
               const header = formatCookieHeader(allowed);
               let valid = false;

@@ -11,7 +11,7 @@ import {
 } from "./models.js";
 
 /** Wiki 登录页面 URL——可见模式下自动导航至此处。 */
-const WIKI_LOGIN_URL = "https://wiki.imgo.tv";
+import { WIKI_BASE_URL } from "../wikiUrl.js";
 
 /** 浏览器会话协议：暴露 Cookie 读取、关闭状态与生命周期方法。 */
 export interface BrowserSession {
@@ -38,7 +38,7 @@ type PlaywrightFactory = () => Promise<any>;
 export class PlaywrightBrowserBackend implements BrowserBackend {
   private readonly factory: PlaywrightFactory;
 
-  constructor(factory?: PlaywrightFactory) {
+  constructor(factory?: PlaywrightFactory, private base = WIKI_BASE_URL) {
     this.factory =
       factory ??
       (async () => {
@@ -119,7 +119,7 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
         const pages =
           typeof context.pages === "function" ? context.pages() : [];
         page = pages[0] ?? (await context.newPage());
-        await page.goto(WIKI_LOGIN_URL, { waitUntil: "domcontentloaded" });
+        await page.goto(this.base, { waitUntil: "domcontentloaded" });
       } catch (e) {
         try {
           await context.close();
@@ -144,7 +144,7 @@ export class PlaywrightBrowserBackend implements BrowserBackend {
     });
 
     return {
-      cookies: async () => await context.cookies(),
+      cookies: async () => await context.cookies(this.base + "/"),
 
       isClosed: () => closed,
 
