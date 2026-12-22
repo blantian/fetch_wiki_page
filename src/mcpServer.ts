@@ -1,3 +1,4 @@
+import {wikiTools,runWikiTool} from "./wikiWrite.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema
@@ -24,6 +25,7 @@ import { AuthRequiredError } from "./auth/models.js";
 import { WikiHttpClient, WikiHttpError } from "./httpClient.js";
 
 const TOOL_NAMES = [
+  ...wikiTools.map(t=>t.name),
   "fetch_wiki_page",
   "search_wiki",
   "get_wiki_attachments",
@@ -277,7 +279,7 @@ export function createMcpServer(defaults: McpServerDeps, resolve?: (base: string
   const server = new Server(
     {
       name: "confluence-wiki-mcp-server",
-      version: "0.3.0"
+      version: "0.4.0"
     },
     {
       capabilities: {
@@ -288,6 +290,7 @@ export function createMcpServer(defaults: McpServerDeps, resolve?: (base: string
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
+      ...wikiTools,
       { name: "wiki_list_sites", description: "列出已登记站点和默认地址", inputSchema: { type: "object", properties: {} } },
       { name: "wiki_probe_site", description: "匿名检测用户指定的 Confluence 部署根地址。register=true 时登记已识别站点，探测不使用浏览器凭据。",
         inputSchema: { type: "object", properties: { register: { type: "boolean" } }, required: ["baseUrl"] } },
@@ -475,7 +478,7 @@ export function createMcpServer(defaults: McpServerDeps, resolve?: (base: string
     ].map(tool => ({
       ...tool, inputSchema: { ...tool.inputSchema, type: "object" as const,
         properties: { ...tool.inputSchema.properties, ...(tool.name === "wiki_list_sites" ? {} : {
-          baseUrl: { type: "string", description: "Confluence 部署根地址（含子路径）。省略时按 URL 或默认站点选择。" }
+          baseUrl: { type: "string", description: "Confluence 部署根地址（含子路径）。写入必填，读取时可按 URL 或默认站点选择。" }
         }) }
       }
     }))
@@ -520,6 +523,11 @@ export function createMcpServer(defaults: McpServerDeps, resolve?: (base: string
     try {
       if (!resolve && base !== WIKI_BASE_URL) throw new Error("Site unavailable");
       const { auth, contentClient } = resolve ? resolve(base) : defaults;
+      if (wikiTools.some(t=>t.name===name)) {
+        if (!(auth instanceof MainChrome)) throw new ChromeError("此工具要求主 Chrome 模式。");
+        if (/^(create|update|append|upload)_/.test(name) && !baseUrl) throw new ChromeError("写操作必须指定 baseUrl。");
+        return jsonToolResult(await runWikiTool(auth,name,args));
+      }
       if (name === "fetch_wiki_page") {
         const input = fetchWikiPageSchema.parse(args ?? {});
         return jsonToolResult(await contentClient.fetchWikiPage(input));
@@ -589,6 +597,9 @@ export function createMcpServer(defaults: McpServerDeps, resolve?: (base: string
       if (error instanceof ChromeError) return jsonToolResult({baseUrl:base,error:error.message},true);
       if (mainChrome && error instanceof WikiHttpError && error.status===403) {
         return jsonToolResult({baseUrl:base,error:"当前账号无权读取该资源。"},true);
+      }
+      if (wikiTools.some(t=>t.name===name) && error instanceof WikiHttpError) {
+        return jsonToolResult({baseUrl:base,status:error.status,error:error.status===409?"版本或名称冲突，请重新读取。":"Wiki 请求失败，请检查目标是否存在、登录状态和权限。"},true);
       }
       if (AUTH_TOOL_NAMES.has(name)) {
         return jsonToolResult(

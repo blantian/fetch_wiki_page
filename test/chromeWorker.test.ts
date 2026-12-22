@@ -20,11 +20,11 @@ function worker() {
   };
   const base="http://example.test";
   runInNewContext(readFileSync("chrome-extension/worker.js","utf8"),{
-    chrome,fetch,URL,location:{origin:base},AbortSignal,btoa
+    chrome,fetch,URL,Blob,FormData,atob,location:{origin:base},AbortSignal,btoa
   });
   listeners.install();
   return {tab,fetch,reply,create,grant:()=>listeners.click(tab),
-    call:(op:string,url?:string)=>listeners.message({id:1,base,op,url})};
+    call:(op:string,url?:string,operation?:unknown)=>listeners.message({id:1,base,op,url,operation})};
 }
 
 it("requires an explicit tab and returns only a boolean identity verdict",async()=>{
@@ -69,4 +69,17 @@ it("never follows content redirects or exports response headers",async()=>{
   w.fetch.mockResolvedValueOnce(new Response("ok",{headers:{"Set-Cookie":"secret"}}));
   await w.call("read",w.tab.url);
   expect(w.reply).toHaveBeenLastCalledWith({id:1,state:"ok",type:"text/plain",data:"b2s="});
+});
+
+it("uses same-origin JSON writes only on content endpoints and never follows redirects",async()=>{
+  const w=worker();
+  await w.grant();
+  const op={method:"POST",body:{type:"page",space:{key:"~me"},title:"Example"}};
+  await w.call("wiki","http://example.test/rest/api/content",op);
+  expect(w.fetch).toHaveBeenCalledWith("http://example.test/rest/api/content",
+    expect.objectContaining({method:"POST",redirect:"manual",credentials:"same-origin",body:JSON.stringify(op.body)}));
+  await w.call("wiki","http://example.test/rest/api/user/current",op);
+  await w.call("wiki","http://example.test/rest/api/content",{method:"DELETE"});
+  await w.call("wiki","https://other.test/rest/api/content",op);
+  expect(w.fetch).toHaveBeenCalledTimes(1);
 });

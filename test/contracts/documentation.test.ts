@@ -16,6 +16,15 @@ const EXPECTED_HEADINGS = [
 ] as const;
 
 const ALL_TOOLS = [
+  "get_wiki_current_user",
+  "get_wiki_personal_space",
+  "list_wiki_spaces",
+  "get_wiki_page_versions",
+  "create_wiki_page",
+  "update_wiki_page",
+  "append_wiki_page",
+  "upload_wiki_attachment",
+
   "wiki_list_sites", "wiki_probe_site", "wiki_set_default_site",
   "fetch_wiki_page",
   "search_wiki",
@@ -180,10 +189,10 @@ describe("README contract", () => {
     expect(jsonCount).toBe(1);
   });
 
-  test("tool table has exactly 16 tools in production order with no extras or duplicates", () => {
+  test("tool table has exactly 24 tools in production order with no extras or duplicates", () => {
     const tools = parseToolTable(readmeText);
     expect(tools).toEqual([...ALL_TOOLS]);
-    expect(tools).toHaveLength(16);
+    expect(tools).toHaveLength(24);
   });
 
   test("auth state table has exactly 10 states in AuthState order", () => {

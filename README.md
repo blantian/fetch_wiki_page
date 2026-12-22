@@ -2,7 +2,7 @@
 
 ## 项目简介
 
-面向 macOS 的 Confluence Wiki 内容获取 MCP 服务器，通过托管 Chrome Profile 自动管理认证，无需手动配置 Cookie。
+面向 macOS 的 Confluence Wiki 读写 MCP 服务器。使用主 Chrome 扩展可在已授权站点创建页面、更新内容和上传附件。
 
 ## 功能
 
@@ -34,7 +34,7 @@ confluence-wiki-mcp auth login
 confluence-wiki-mcp auth status
 ```
 
-首次运行打开独立的本地 Chrome Profile，完成一次交互式 Wiki 登录。后续 MCP 进程自动重用会话，正常工具调用不会打开可见浏览器。认证仅使用托管 Chrome Profile，不需要也不支持通过环境变量或文件配置凭据。
+上述 CLI 命令仅适用于独立托管 Chrome Profile。要复用日常登录并写入，请直接按下方“主 Chrome 接入”配置扩展和原生消息主机。
 
 ```bash
 confluence-wiki-mcp auth logout --confirm
@@ -62,6 +62,14 @@ confluence-wiki-mcp auth logout --confirm
 
 | 工具 | 说明 |
 |---|---|
+| `get_wiki_current_user` | 查看当前用户 |
+| `get_wiki_personal_space` | 验证个人空间与主页 |
+| `list_wiki_spaces` | 分页列出可见空间 |
+| `get_wiki_page_versions` | 查询历史版本 |
+| `create_wiki_page` | 创建 Markdown 子页 |
+| `update_wiki_page` | 按版本替换页面 |
+| `append_wiki_page` | 保留原文并追加内容 |
+| `upload_wiki_attachment` | 上传新附件，不覆盖同名文件 |
 | `wiki_list_sites` | 返回已登记站点与默认站点 |
 | `wiki_probe_site` | 匿名探测部署根地址，传入 `register=true` 登记已识别站点 |
 | `wiki_set_default_site` | 按 `baseUrl` 选择已登记的默认站点 |
@@ -95,6 +103,17 @@ confluence-wiki-mcp auth logout --confirm
 3. 本机注册主机后重启 MCP，自动优先使用主 Chrome，显式令牌配置优先。可设置 `CONFLUENCE_BROWSER=main` 强制主 Chrome，或 `managed` 使用旧托管模式。主 Chrome 不可用时不会自动切换到独立浏览器。
 4. 扩展使用 activeTab 和隔离脚本，浏览器自行发送同源请求。授权范围为所选标签的来源，同源不同路径共享 Chrome 网站会话。HTTP 会明文传输浏览器凭据。扩展没有 Cookie 权限。仅在可信网络中授权。当前单个响应最大 16 MiB，不自动跟随内容重定向。
 5. 登录返回 pending 时在主浏览器完成认证后重试。主浏览器模式的 logout 只解除本地来源关联，不退出网站。需完全撤销 activeTab 权限时关闭已授权标签。
+
+### 0.4.0 个人空间写入
+
+新增的八项工具使用主 Chrome 和扩展 1.1.0。升级后重新运行原生主机安装脚本，在扩展管理页重新加载扩展并重新授权目标标签。主 Chrome 的授权包含当前站点的读写，个人空间不一定私密，请先检查空间权限。
+
+明确提供 `baseUrl`。写操作默认预览，核对目标与正文后用相同参数加 `confirm: true` 提交。默认只写本人个人空间。团队空间须获得用户明确授权并同时指定 `spaceKey` 和 `allowTeamSpace: true`。不提供删除操作。
+
+- 创建时传 `title` 和 `markdown`，可指定同空间的 `parentId`，默认挂到个人主页。
+- 修改、追加和上传均传 `pageId` 和当前 `expectedVersion`。更新会替换正文，追加保留原有 storage 内容。发生冲突先重新读取，超时先检查是否已提交。
+- 附件使用 `filename` 和 `base64`，原文件最多 600 KiB。先上传，再以 `![示意图](attachment:diagram.png)` 嵌入。也支持 HTTP(S) 链接、表格、标题和代码块，原始 HTML 按文本处理。
+- Confluence 7.13 的历史查询兼容 experimental 接口。列表使用 start 和 limit 分页。HTTP 站点上的会话与正文没有 TLS 保护。
 
 ## 使用规范
 

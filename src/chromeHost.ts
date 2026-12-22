@@ -1,3 +1,4 @@
+import {validateOperation} from "./wikiOperation.js";
 import {createServer,createConnection,type Socket} from "node:net";
 import {mkdirSync,lstatSync,unlinkSync} from "node:fs";
 import {randomUUID} from "node:crypto";
@@ -19,15 +20,18 @@ const server=createServer(socket=>{
   socket.setEncoding("utf8");
   socket.on("data",chunk=>{
     line+=chunk;
-    if(line.length>32000 || waiting.has(id)) return socket.destroy();
+    if(line.length>950000 || waiting.has(id)) return socket.destroy();
     if(!line.endsWith("\n")) return;
     try {
-      const {base,op,url}=JSON.parse(line) as Request;
-      if(!base || sites.select(base)!==base || !["status","read","login","logout"].includes(op)) throw Error();
+      const {base,op,url,operation}=JSON.parse(line) as Request;
+      if(!base || sites.select(base)!==base || !["status","read","wiki","login","logout"].includes(op)) throw Error();
       if(op==="read" && (!url || !allowedRead(base,url) || sites.select(base,url)!==base)) throw Error();
       if(!sites.owns(base,new URL(base+"/rest/api/user/current"))) throw Error();
+      if(op==="wiki" && (!url || sites.select(base,url)!==base)) throw Error();
+      const api=op==="wiki" ? validateOperation(base,url!,operation) : undefined;
       waiting.set(id,socket);
-      const body=Buffer.from(JSON.stringify({id,base,op,url:op==="read"?url:undefined}));
+      const body=Buffer.from(JSON.stringify({id,base,op,url:op==="read"||api?url:undefined,operation:api}));
+      if(body.length>1000000) throw Error();
       const header=Buffer.alloc(4);
       header.writeUInt32LE(body.length);
       process.stdout.write(Buffer.concat([header,body]));

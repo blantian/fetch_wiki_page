@@ -1,7 +1,7 @@
 {
   "name": "confluence-wiki-mcp-server",
-  "version": "0.3.0",
-  "description": "MCP stdio server for fetching Confluence Wiki pages across multiple sites with main or managed Chrome authentication.",
+  "version": "0.4.0",
+  "description": "Read Confluence sites and write pages with the main Chrome session on macOS.",
   "type": "module",
   "main": "dist/index.js",
   "files": [
@@ -42,11 +42,13 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.4",
     "cheerio": "^1.0.0",
+    "marked": "15.0.12",
     "playwright-core": "^1.61.1",
     "turndown": "^7.2.0",
     "turndown-plugin-gfm": "^1.0.2",
     "undici": "^6.21.3",
-    "zod": "^3.25.76"
+    "zod": "^3.25.76",
+    "zod-to-json-schema": "3.25.2"
   },
   "devDependencies": {
     "@types/node": "^22.13.14",

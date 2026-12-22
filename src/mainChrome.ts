@@ -1,3 +1,4 @@
+import {validateOperation,type WikiOperation} from "./wikiOperation.js";
 import {createConnection} from "node:net";
 import {homedir} from "node:os";
 import {join} from "node:path";
@@ -7,7 +8,7 @@ import {inSite} from "./wikiUrl.js";
 
 export const bridgeDir = join(homedir(),".confluence-wiki-mcp");
 export const bridgeSocket = join(bridgeDir,"chrome.sock");
-export type Request = {base:string;op:"status"|"login"|"read"|"logout";url?:string};
+export type Request = {base:string;op:"status"|"login"|"read"|"logout"|"wiki";url?:string;operation?:WikiOperation};
 type Reply = {state:string;data?:string;type?:string;status?:number};
 export class ChromeError extends Error {}
 
@@ -54,6 +55,19 @@ export class MainChrome {
     return this.statusNow();
   }
   get baseUrl() {return this.base;}
+  async wiki(path:string,operation:WikiOperation={method:"GET"}) {
+    const url=this.base+path;
+    validateOperation(this.base,url,operation);
+    const request:Request={base:this.base,op:"wiki",url,operation};
+    if (Buffer.byteLength(JSON.stringify(request))>950000) throw new ChromeError("内容超过原生消息大小限制。");
+    const reply=await this.rpc(request);
+    if(reply.state==="grant") throw new ChromeError("请在当前 Wiki 标签点击 Confluence MCP 重新授权。");
+    if(reply.state==="forbidden") throw new WikiHttpError("Forbidden",403);
+    if(reply.state==="error") throw new WikiHttpError("Wiki API",reply.status??500);
+    if(reply.state!=="ok" || !reply.data || !reply.type?.includes("json"))
+      throw new ChromeError("未取得有效 JSON。请检查登录、扩展版本和写入结果，勿盲目重试。");
+    return JSON.parse(Buffer.from(reply.data,"base64").toString());
+  }
   async getJson<T>(url:string):Promise<T> {
     const {bytes,mediaType}=await this.read(url);
     if(!mediaType?.includes("json")) throw new ChromeError("Wiki 未返回 JSON，请检查登录状态。");
